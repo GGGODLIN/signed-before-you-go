@@ -1,15 +1,13 @@
 import { mkdirSync } from "node:fs";
 import { expect, test } from "./fixtures";
 
-test.use({ launchOptions: { args: ["--use-fake-device-for-media-stream"] }, permissions: [] });
+// The headless shell cannot open a camera at all (NotSupportedError even when granted); the full Chromium
+// build refuses an ungranted camera with NotAllowedError, as a desktop browser does when the user blocks it.
+test.use({ channel: "chromium", launchOptions: { args: ["--use-fake-device-for-media-stream"] }, permissions: [] });
 
 test("AC3: a refused camera shows the next action instead of a blank screen", async ({ page }) => {
   await page.route("**/api/recognise", (route) => route.abort());
   await page.route("**/api/read-back", (route) => route.abort());
-  // Headless Chromium can report a device failure instead of a permission error.
-  await page.addInitScript(() => {
-    navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException("Camera permission denied", "NotAllowedError"));
-  });
   await page.goto("/");
   await page.getByRole("button", { name: /record my own clips/i }).click();
   await page.getByRole("button", { name: /i agree — turn on the camera/i }).click();
