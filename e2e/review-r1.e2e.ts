@@ -78,6 +78,10 @@ test.describe("recording review", () => {
     await page.getByRole("button", { name: /record my own clips/i }).click();
     const dialog = page.getByRole("alertdialog");
     await expect(dialog).toContainText(/replace/i);
+    // The question must sit with the button that raised it, not further down the page.
+    const startActions = page.locator("section", { has: page.getByRole("button", { name: /record my own clips/i }) });
+    await expect(startActions.getByRole("alertdialog")).toHaveCount(1);
+    await expect(dialog).toBeInViewport();
     await dialog.getByRole("button", { name: /keep/i }).click();
     await page.getByRole("button", { name: /continue with my items/i }).click();
     await expect(first.getByTestId("card-badge")).toContainText(/^on card/i);

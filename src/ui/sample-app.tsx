@@ -299,25 +299,26 @@ export function SampleApp() {
     return <main className={styles.shell} aria-busy="true"><p className={styles.lead}>Loading…</p></main>;
   }
 
-  const notices = <>
+  const statusNotices = <>
     <PoolNoticeLine notice={notice} />
     <StorageNoticeLine notice={storageNotice} />
-    {replacement && (
-      <ConfirmDialog
-        question={replacement === "sample" ? "Replace your items with the sample?" : "Replace your items with a new recording run?"}
-        confirmText="Replace items"
-        onCancel={() => {
-          setReplacement(null);
-          replacementTrigger.current?.focus();
-        }}
-        onConfirm={() => {
-          setReplacement(null);
-          if (replacement === "sample") startSample();
-          else startRecordingRun();
-        }}
-      />
-    )}
   </>;
+  const replaceConfirm = replacement && (
+    <ConfirmDialog
+      question={replacement === "sample" ? "Replace your items with the sample?" : "Replace your items with a new recording run?"}
+      confirmText="Replace items"
+      onCancel={() => {
+        setReplacement(null);
+        replacementTrigger.current?.focus();
+      }}
+      onConfirm={() => {
+        setReplacement(null);
+        if (replacement === "sample") startSample();
+        else startRecordingRun();
+      }}
+    />
+  );
+  const notices = <>{statusNotices}{replaceConfirm}</>;
   if (state.view === "record") {
     const target = state.entries.find(({ item }) => item.id === again);
     return (
@@ -377,7 +378,8 @@ export function SampleApp() {
       headingRef={homeHeading}
       hasItems={state.entries.length > 0}
       passcode={passcode}
-      notice={notices}
+      notice={statusNotices}
+      confirm={replaceConfirm}
       onPasscode={(value) => {
         latestRequest.current++;
         passcodeRef.current = value;
@@ -451,13 +453,15 @@ type HomeProps = {
   hasItems: boolean;
   passcode: string;
   notice: ReactNode;
+  // Shown under the start buttons so the question appears where the user just clicked.
+  confirm: ReactNode;
   onPasscode: (value: string) => void;
   onStart: () => void;
   onRecord: () => void;
   onContinue: () => void;
 };
 
-function Home({ headingRef, hasItems, passcode, notice, onPasscode, onStart, onRecord, onContinue }: HomeProps) {
+function Home({ headingRef, hasItems, passcode, notice, confirm, onPasscode, onStart, onRecord, onContinue }: HomeProps) {
   return (
     <main className={styles.shell}>
       <header className={styles.hero}>
@@ -485,6 +489,7 @@ function Home({ headingRef, hasItems, passcode, notice, onPasscode, onStart, onR
             <p className={styles.note}>Starting the sample or a new recording replaces your items.</p>
           </>
         )}
+        {confirm}
       </section>
       <section className={styles.judge} aria-labelledby="judge-title">
         <h2 id="judge-title"><Icon name="key" /> Contest judge?</h2>
