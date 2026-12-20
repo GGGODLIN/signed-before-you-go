@@ -1,0 +1,5 @@
+# The Vercel CLI uploads gitignored files unless they are listed here.
+.scratch
+/test-results
+/playwright-report
+/blob-report
