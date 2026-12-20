@@ -1,5 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
-import type { RouteError } from "../domain/api";
+import type { Pool, RouteError } from "../domain/api";
 import { asRecord } from "./as-record";
 import { createProvider, ProviderError } from "./sign-speak";
 
@@ -34,9 +34,12 @@ function matchesPasscode(provided: string | null, configured: string | undefined
   return timingSafeEqual(expected, padded) && supplied.length === expected.length;
 }
 
+export function poolFor(request: Request): Pool {
+  return matchesPasscode(request.headers.get("x-judge-passcode"), process.env.JUDGE_PASSCODE) ? "judge" : "public";
+}
+
 export function providerFor(request: Request) {
-  const isJudge = matchesPasscode(request.headers.get("x-judge-passcode"), process.env.JUDGE_PASSCODE);
-  const key = isJudge ? process.env.SIGN_SPEAK_KEY_JUDGE : process.env.SIGN_SPEAK_KEY_PUBLIC;
+  const key = poolFor(request) === "judge" ? process.env.SIGN_SPEAK_KEY_JUDGE : process.env.SIGN_SPEAK_KEY_PUBLIC;
   if (!key) throw new RequestError(503, "missing-pool-key", "try-sample");
   return createProvider(key);
 }

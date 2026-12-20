@@ -4,7 +4,7 @@ import { sampleIds, type Cleanup, type LiveDraft, type RecogniseResult, type Sam
 import { checkClipCount, checkClipDuration } from "../../../domain/caps";
 import { compareDrafts, type Model, type ModelDraft } from "../../../domain/drafts";
 import {
-  CLEANUP_DEADLINE_MS, providerFor, readJson, RequestError, routeFailure,
+  CLEANUP_DEADLINE_MS, poolFor, providerFor, readJson, RequestError, routeFailure,
   upstreamDetails, versionNumber, withDeadline, WORK_DEADLINE_MS,
 } from "../../../server/route-support";
 import { recognitionModels, type Provider } from "../../../server/sign-speak";
@@ -129,7 +129,7 @@ export async function POST(request: Request) {
     if (uploaded) cleanup = await deleteUploadedFile(uploaded.provider, uploaded.fileId);
   }
 
-  const receipt = { source: "live" as const, sampleId, models, cleanup };
+  const receipt = { source: "live" as const, pool: poolFor(request), sampleId, models, cleanup };
   const { glance, gaze } = drafts;
   if (failure || version === null || !glance || !gaze) {
     const { status, error } = failure ?? routeFailure(null);

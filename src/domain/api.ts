@@ -4,6 +4,9 @@ import type { DraftComparison, Model } from "./drafts";
 export const sampleIds = ["appointment-three-oclock", "metformin-dose", "penicillin-allergy"] as const;
 export type SampleId = typeof sampleIds[number];
 
+// Which Sign-Speak key served the request: the judge key only after a valid passcode.
+export type Pool = "public" | "judge";
+
 type ActionCode = Extract<CapResult, { ok: false }>["reason"]
   | "invalid-request" | "invalid-sample" | "clip-too-large" | "missing-pool-key"
   | "timeout" | "insufficient-credits" | "quota-exceeded" | "rate-limited"
@@ -31,6 +34,7 @@ type TranslationReceipt = { model: string; jobId: string | null; error?: RouteEr
 
 type RecogniseReceipt = {
   source: "live";
+  pool: Pool;
   version: number | null;
   sampleId: SampleId | null;
   models: Record<Model, TranslationReceipt>;
@@ -45,7 +49,7 @@ export type RecogniseResult = RecogniseReceipt & (
 
 export type ReadBackAsset = { url: string; durationSeconds: number; expiresAt: number };
 
-export type ReadBackResult = { source: "live"; model: string } & (
+export type ReadBackResult = { source: "live"; pool: Pool; model: string } & (
   | ({ ok: true; version: number; generationId: string } & ReadBackAsset)
   | { ok: false; version: number | null; generationId: string | null; error: RouteError }
 );

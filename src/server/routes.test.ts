@@ -106,6 +106,24 @@ it.each(lanes.flatMap((lane) => callers.map((caller) => ({ ...lane, ...caller })
   },
 );
 
+it.each(lanes.flatMap((lane) => callers.map((caller) => ({ ...lane, ...caller }))))(
+  "reports the pool whose key served $lane with $caller",
+  async ({ call, code, key }) => {
+    const result = await (await call(code)).json();
+    expect(result.pool).toBe(key === judgeKey ? "judge" : "public");
+  },
+);
+
+it.each(callers)("reports the selected pool on requests refused before the provider, with $caller", async ({ code, key }) => {
+  const pool = key === judgeKey ? "judge" : "public";
+  const unknownSample = await recognise(sampleRequest(code, { sampleId: "unknown-sample" }));
+  const staleReadBack = await readBack(readBackRequest(code, { requestedVersion: 6 }));
+  expect([unknownSample.status, staleReadBack.status]).toEqual([400, 409]);
+  expect((await unknownSample.json()).pool).toBe(pool);
+  expect((await staleReadBack.json()).pool).toBe(pool);
+  expect(createProvider).not.toHaveBeenCalled();
+});
+
 it("uploads once and deletes the shared file only after both translations finish", async () => {
   let finishGlance!: () => void;
   const glanceMayFinish = new Promise<void>((resolve) => { finishGlance = resolve; });
@@ -349,7 +367,7 @@ describe("read-back", () => {
     const response = await readBack(readBackRequest());
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
-      ok: true, source: "live", version: 7, model: "slg.3.md", generationId: "gen_fixture", ...generation,
+      ok: true, source: "live", pool: "public", version: 7, model: "slg.3.md", generationId: "gen_fixture", ...generation,
     });
     expect(fake.startGeneration).toHaveBeenCalledExactlyOnceWith(draft.text, expect.any(AbortSignal));
   });

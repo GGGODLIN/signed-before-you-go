@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 
 export type IconName =
   | "play" | "check" | "warning" | "pencil" | "repeat" | "card" | "lock" | "avatar"
-  | "clock" | "pill" | "alert" | "trash" | "back" | "film" | "eye" | "skip";
+  | "clock" | "pill" | "alert" | "trash" | "back" | "film" | "eye" | "skip" | "camera" | "record" | "stop" | "key";
 
 const paths: Record<IconName, ReactNode> = {
   play: <path d="M8 5v14l11-7z" fill="currentColor" stroke="none" />,
@@ -21,6 +21,10 @@ const paths: Record<IconName, ReactNode> = {
   film: <><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M10 9.5v5l4.5-2.5z" fill="currentColor" /></>,
   eye: <><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z" /><circle cx="12" cy="12" r="2.8" /></>,
   skip: <><path d="M6 6l9 6-9 6z" /><path d="M18 6v12" /></>,
+  camera: <><rect x="2.5" y="6.5" width="13" height="11" rx="2" /><path d="M15.5 10.5l6-3.5v10l-6-3.5" /></>,
+  record: <circle cx="12" cy="12" r="6.5" fill="currentColor" stroke="none" />,
+  stop: <rect x="6.5" y="6.5" width="11" height="11" rx="1.5" fill="currentColor" stroke="none" />,
+  key: <><circle cx="8" cy="12" r="3.5" /><path d="M11.5 12H21M18 12v3M15 12v2" /></>,
 };
 
 export function Icon({ name, size = 22 }: { name: IconName; size?: number }) {

@@ -1,24 +1,31 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import type { SampleId } from "../domain/api";
+import type { Pool, ReadBackResult, RecogniseResult, SampleId } from "../domain/api";
+import { MAX_RUN_CLIPS } from "../domain/caps";
 import type { DraftReading, HoldReason, KeyValueChip, KeyValueKind, Model } from "../domain/drafts";
 import { buildCard, type CardResult } from "../domain/items";
 import { sampleById, samples } from "../samples/catalog";
-import { recogniseSample, requestReadBack } from "./api-client";
+import { recogniseRecording, recogniseSample, requestReadBack, type RecordedClip } from "./api-client";
+import { clipBlob, clipUrl, dropAllClips, dropClip, keepClip } from "./clips";
 import { Icon, type IconName } from "./icons";
 import { draftLabel, readBackLabel, readingLabel } from "./labels";
+import { Recorder } from "./recorder";
 import {
   readBackText, reduceApp, restore, wantsAutoReadBack,
-  type Action, type AppState, type ChipSource, type Entry, type Problem,
+  type Action, type AppState, type ChipSource, type Entry, type Outcome, type Problem,
 } from "./state";
 import { loadSaved, save } from "./storage";
 import styles from "./sample-app.module.css";
 
 type Editing = { itemId: string; source: ChipSource; index: number } | null;
 
+type PoolNotice = { pool: Pool; withPasscode: boolean } | null;
+
 type Handlers = {
   sendAgain: (itemId: string) => void;
+  recordAgain: (itemId: string) => void;
+  trySample: () => void;
   skip: (itemId: string) => void;
   choose: (itemId: string, model: Model) => void;
   editChip: (itemId: string, source: ChipSource, index: number, value: string) => void;
@@ -73,6 +80,12 @@ export function SampleApp() {
   const [state, setState] = useState<AppState | null>(null);
   const [editing, setEditing] = useState<Editing>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  // The judge passcode lives only in this component: never stored, gone after a reload.
+  const [passcode, setPasscode] = useState("");
+  const passcodeRef = useRef("");
+  const [notice, setNotice] = useState<PoolNotice>(null);
+  const [consented, setConsented] = useState(false);
+  const [again, setAgain] = useState<string | null>(null);
   const current = useRef<AppState | null>(null);
 
   useEffect(() => {
@@ -100,15 +113,21 @@ export function SampleApp() {
     return next;
   }, []);
 
+  const notePool = useCallback((outcome: Outcome<RecogniseResult | ReadBackResult>, sent: string) => {
+    if (outcome.kind === "result" && outcome.result.pool) setNotice({ pool: outcome.result.pool, withPasscode: Boolean(sent.trim()) });
+  }, []);
+
   const signBack = useCallback(async (itemId: string) => {
     const entry = current.current?.entries.find(({ item }) => item.id === itemId);
     const text = entry ? readBackText(entry) : null;
     if (!entry || !text) return;
     const version = entry.item.currentVersion;
     dispatch({ type: "readback-started", itemId, version });
-    const outcome = await requestReadBack(text, version);
+    const sent = passcodeRef.current;
+    const outcome = await requestReadBack(text, version, sent);
+    notePool(outcome, sent);
     dispatch({ type: "readback-settled", itemId, version, outcome });
-  }, [dispatch]);
+  }, [dispatch, notePool]);
 
   const autoSignBack = useCallback((next: AppState | null) => {
     for (const entry of next?.entries ?? []) {
@@ -116,25 +135,80 @@ export function SampleApp() {
     }
   }, [signBack]);
 
-  const recognise = useCallback(async (itemId: string, sampleId: SampleId, version: number, clipCount: number) => {
-    const outcome = await recogniseSample(sampleId, version, clipCount);
+  const recognise = useCallback(async (itemId: string, version: number, clipCount: number) => {
+    const entry = current.current?.entries.find(({ item }) => item.id === itemId);
+    if (!entry) return;
+    const sent = passcodeRef.current;
+    let outcome: Outcome<RecogniseResult>;
+    if (entry.sampleId) {
+      outcome = await recogniseSample(entry.sampleId, version, clipCount, sent);
+    } else {
+      const blob = clipBlob(entry.item.clip.id);
+      if (!blob || !entry.recording) return;
+      const clip = { blob, mimeType: entry.recording.mimeType, durationSeconds: entry.item.clip.durationSeconds };
+      outcome = await recogniseRecording(clip, version, clipCount, sent);
+    }
+    notePool(outcome, sent);
     autoSignBack(dispatch({ type: "recognition-settled", itemId, version, outcome }));
-  }, [autoSignBack, dispatch]);
+  }, [autoSignBack, dispatch, notePool]);
 
   const startSample = () => {
     const ids = samples.map(({ id }) => ({ itemId: crypto.randomUUID(), sampleId: id }));
     setEditing(null);
+    dropAllClips();
     dispatch({ type: "start-sample", ids });
-    for (const { itemId, sampleId } of ids) void recognise(itemId, sampleId, 1, ids.length);
+    for (const { itemId } of ids) void recognise(itemId, 1, ids.length);
+  };
+
+  const showRecorder = (itemId: string | null) => {
+    setAgain(itemId);
+    setEditing(null);
+    dispatch({ type: "show", view: "record" });
+  };
+
+  // Called when the recorder stops; returns the clip number, or null when the run is already full.
+  const onRecorded = (clip: RecordedClip): number | null => {
+    const clipId = crypto.randomUUID();
+    const saved = { id: clipId, durationSeconds: clip.durationSeconds };
+    keepClip(clipId, clip.blob);
+    const target = again ? current.current?.entries.find(({ item }) => item.id === again) : undefined;
+    if (target?.recording) {
+      const next = dispatch({ type: "re-record", itemId: target.item.id, clip: saved, mimeType: clip.mimeType });
+      const updated = next?.entries.find(({ item }) => item.id === target.item.id);
+      if (!next || !updated) {
+        dropClip(clipId);
+        return null;
+      }
+      dropClip(target.item.clip.id);
+      void recognise(target.item.id, updated.item.currentVersion, next.entries.length);
+      setAgain(null);
+      dispatch({ type: "show", view: "items" });
+      return target.recording.number;
+    }
+    const itemId = crypto.randomUUID();
+    const next = dispatch({ type: "add-recording", itemId, clip: saved, mimeType: clip.mimeType });
+    const entry = next?.entries.find(({ item }) => item.id === itemId);
+    if (!next || !entry?.recording) {
+      dropClip(clipId);
+      return null;
+    }
+    void recognise(itemId, 1, next.entries.length);
+    return entry.recording.number;
   };
 
   const handlers: Handlers = {
     sendAgain: (itemId) => {
       const next = dispatch({ type: "send-again", itemId });
       const entry = next?.entries.find(({ item }) => item.id === itemId);
-      if (next && entry) void recognise(itemId, entry.sampleId, entry.item.currentVersion, next.entries.length);
+      if (next && entry) void recognise(itemId, entry.item.currentVersion, next.entries.length);
     },
-    skip: (itemId) => dispatch({ type: "skip", itemId }),
+    recordAgain: (itemId) => showRecorder(itemId),
+    trySample: () => startSample(),
+    skip: (itemId) => {
+      const entry = current.current?.entries.find(({ item }) => item.id === itemId);
+      if (entry?.recording) dropClip(entry.item.clip.id);
+      dispatch({ type: "skip", itemId });
+    },
     choose: (itemId, model) => {
       setEditing(null);
       autoSignBack(dispatch({ type: "choose", itemId, model }));
@@ -153,6 +227,31 @@ export function SampleApp() {
     return <main className={styles.shell} aria-busy="true"><p className={styles.lead}>Loading…</p></main>;
   }
 
+  const recordings = state.entries.every(({ recording }) => recording) ? state.entries.length : 0;
+  const poolNotice = <PoolNoticeLine notice={notice} />;
+  if (state.view === "record") {
+    const target = state.entries.find(({ item }) => item.id === again);
+    return (
+      <Recorder
+        consented={consented}
+        clipCount={recordings}
+        again={target?.recording?.number ?? null}
+        notice={poolNotice}
+        onConsent={() => setConsented(true)}
+        onRecorded={onRecorded}
+        onTrySample={startSample}
+        onBack={() => {
+          setAgain(null);
+          dispatch({ type: "show", view: state.entries.length ? "items" : "home" });
+        }}
+        onItems={() => {
+          setAgain(null);
+          dispatch({ type: "show", view: "items" });
+        }}
+      />
+    );
+  }
+
   const card = buildCard(state.entries.map(({ item }) => item), state.appointmentDate);
   if (state.view === "card" && card.ok) {
     return <VisitCard state={state} card={card} onBack={() => dispatch({ type: "show", view: "items" })} />;
@@ -164,11 +263,15 @@ export function SampleApp() {
         card={card}
         editing={editing}
         handlers={handlers}
+        notice={poolNotice}
+        canRecordMore={recordings > 0 && recordings < MAX_RUN_CLIPS}
+        onRecordMore={() => showRecorder(null)}
         confirmReset={confirmReset}
         onConfirmReset={setConfirmReset}
         onReset={() => {
           setConfirmReset(false);
           setEditing(null);
+          dropAllClips();
           dispatch({ type: "reset" });
         }}
         onDate={(date) => dispatch({ type: "set-date", date })}
@@ -176,7 +279,33 @@ export function SampleApp() {
       />
     );
   }
-  return <Home hasItems={state.entries.length > 0} onStart={startSample} onContinue={() => dispatch({ type: "show", view: "items" })} />;
+  return (
+    <Home
+      hasItems={state.entries.length > 0}
+      passcode={passcode}
+      notice={poolNotice}
+      onPasscode={(value) => {
+        passcodeRef.current = value;
+        setPasscode(value);
+      }}
+      onStart={startSample}
+      onRecord={() => showRecorder(null)}
+      onContinue={() => dispatch({ type: "show", view: "items" })}
+    />
+  );
+}
+
+function PoolNoticeLine({ notice }: { notice: PoolNotice }) {
+  if (!notice || (notice.pool === "public" && !notice.withPasscode)) return null;
+  const accepted = notice.pool === "judge";
+  return (
+    <p data-testid="pool-notice" role="status" className={accepted ? styles.poolOk : styles.poolWarn}>
+      <Icon name={accepted ? "check" : "warning"} size={18} />
+      {accepted
+        ? "Judge passcode accepted — using the judge quota."
+        : "Passcode not accepted — still using the public quota."}
+    </p>
+  );
 }
 
 function PrivacyNote() {
@@ -191,7 +320,17 @@ function PrivacyNote() {
   );
 }
 
-function Home({ hasItems, onStart, onContinue }: { hasItems: boolean; onStart: () => void; onContinue: () => void }) {
+type HomeProps = {
+  hasItems: boolean;
+  passcode: string;
+  notice: ReactNode;
+  onPasscode: (value: string) => void;
+  onStart: () => void;
+  onRecord: () => void;
+  onContinue: () => void;
+};
+
+function Home({ hasItems, passcode, notice, onPasscode, onStart, onRecord, onContinue }: HomeProps) {
   return (
     <main className={styles.shell}>
       <header className={styles.hero}>
@@ -209,12 +348,32 @@ function Home({ hasItems, onStart, onContinue }: { hasItems: boolean; onStart: (
           <Icon name="play" /> Try the sample — no camera needed
         </button>
         <p className={styles.note}>Three short clips signed by an avatar go to live IRIS 5. Reading takes about 30 seconds.</p>
+        <button type="button" className={styles.secondary} onClick={onRecord}>
+          <Icon name="camera" /> Record my own clips
+        </button>
+        <p className={styles.note}>Camera only, no microphone. Up to 3 clips, 10 seconds each. You see what is sent before the camera turns on.</p>
         {hasItems && (
           <>
             <button type="button" className={styles.secondary} onClick={onContinue}><Icon name="back" /> Continue with my items</button>
-            <p className={styles.note}>Starting the sample again replaces your items.</p>
+            <p className={styles.note}>Starting the sample or a new recording replaces your items.</p>
           </>
         )}
+      </section>
+      <section className={styles.judge} aria-labelledby="judge-title">
+        <h2 id="judge-title"><Icon name="key" /> Contest judge?</h2>
+        <label className={styles.judgeField}>
+          <span>Judge passcode (optional)</span>
+          <input
+            data-testid="judge-passcode"
+            type="password"
+            autoComplete="off"
+            spellCheck={false}
+            value={passcode}
+            onChange={(event) => onPasscode(event.target.value)}
+          />
+        </label>
+        <p className={styles.note}>Sends your requests to the quota kept for judges. Kept only in this tab until you reload; never saved.</p>
+        {notice}
       </section>
       <section className={styles.sampleList} aria-labelledby="sample-list-title">
         <h2 id="sample-list-title">What the sample clips sign</h2>
@@ -234,6 +393,9 @@ type ItemsViewProps = {
   card: CardResult;
   editing: Editing;
   handlers: Handlers;
+  notice: ReactNode;
+  canRecordMore: boolean;
+  onRecordMore: () => void;
   confirmReset: boolean;
   onConfirmReset: (value: boolean) => void;
   onReset: () => void;
@@ -241,7 +403,8 @@ type ItemsViewProps = {
   onShow: (view: AppState["view"]) => void;
 };
 
-function ItemsView({ state, card, editing, handlers, confirmReset, onConfirmReset, onReset, onDate, onShow }: ItemsViewProps) {
+function ItemsView(props: ItemsViewProps) {
+  const { state, card, editing, handlers, notice, canRecordMore, onRecordMore, confirmReset, onConfirmReset, onReset, onDate, onShow } = props;
   const onCard = card.ok ? card.card.items.length : 0;
   return (
     <main className={styles.shell}>
@@ -258,6 +421,7 @@ function ItemsView({ state, card, editing, handlers, confirmReset, onConfirmRese
           </div>
         </div>
       )}
+      {notice}
       <header className={styles.hero}>
         <h1>Check each item</h1>
         <p className={styles.lead}>Fix any wrong value, then tap <strong>Looks right</strong>. Only checked items go on your card.</p>
@@ -273,6 +437,11 @@ function ItemsView({ state, card, editing, handlers, confirmReset, onConfirmRese
           </li>
         ))}
       </ol>
+      {canRecordMore && (
+        <button type="button" className={styles.secondary} onClick={onRecordMore}>
+          <Icon name="camera" /> Record another clip
+        </button>
+      )}
       <PrivacyNote />
       <footer data-testid="card-dock" className={styles.dock}>
         <p><strong>{onCard}</strong> of {state.entries.length} on card</p>
@@ -285,7 +454,8 @@ function ItemsView({ state, card, editing, handlers, confirmReset, onConfirmRese
 }
 
 function EntryCard({ entry, editing, handlers }: { entry: Entry; editing: Editing; handlers: Handlers }) {
-  const sample = sampleById(entry.sampleId);
+  const sample = entry.sampleId ? sampleById(entry.sampleId) : null;
+  const recorded = entry.recording;
   const { item } = entry;
   const id = item.id;
   const onCard = item.check?.version === item.currentVersion && Boolean(item.draft?.text.trim());
@@ -295,22 +465,37 @@ function EntryCard({ entry, editing, handlers }: { entry: Entry; editing: Editin
   const problem = entry.problem?.version === item.currentVersion ? entry.problem.value : null;
   const unread = !reading && !comparison && !item.draft;
   const editAt = (source: ChipSource) => editing?.source === source ? editing.index : null;
+  const ownClip = recorded ? clipUrl(item.clip.id) : null;
+  const testId = recorded ? `item-recording-${recorded.number}` : `item-${entry.sampleId}`;
 
   return (
-    <article data-testid={`item-${entry.sampleId}`} className={styles.entry}>
+    <article data-testid={testId} className={styles.entry}>
       <header className={styles.entryHead}>
-        <span className={styles.entryIcon}><Icon name={sampleIcons[entry.sampleId]} /></span>
-        <h2>{sample.title}</h2>
+        <span className={styles.entryIcon}><Icon name={entry.sampleId ? sampleIcons[entry.sampleId] : "film"} /></span>
+        <h2>{sample?.title ?? `Clip ${recorded?.number ?? ""}`}</h2>
         <span data-testid="version" className={styles.version}>Version {item.currentVersion}</span>
         <span data-testid="card-badge" className={onCard ? styles.onCard : styles.offCard}>
           {onCard && item.check ? `On card · checked ${formatTime(item.check.at)}` : "Not on card"}
         </span>
       </header>
 
-      <div className={styles.clip}>
-        <video src={sample.clip} muted playsInline controls preload="metadata" aria-label={`Sample clip: ${sample.title}`} />
-        <p><Icon name="film" size={18} /> Pre-recorded avatar clip. It signs: <q>{sample.signs}</q></p>
-      </div>
+      {sample && (
+        <div className={styles.clip}>
+          <video src={sample.clip} muted playsInline controls preload="metadata" aria-label={`Sample clip: ${sample.title}`} />
+          <p><Icon name="film" size={18} /> Pre-recorded avatar clip. It signs: <q>{sample.signs}</q></p>
+        </div>
+      )}
+      {recorded && (
+        <div className={styles.clip}>
+          {ownClip
+            ? <video src={ownClip} muted playsInline controls preload="metadata" aria-label={`Your clip ${recorded.number}`} />
+            : <span className={styles.noClip}><Icon name="film" /></span>}
+          <p>
+            <Icon name="camera" size={18} /> Your recording, {item.clip.durationSeconds.toFixed(1)} s.{" "}
+            {ownClip ? "It stays in this tab only." : "The video is not kept after a reload; record again to replace it."}
+          </p>
+        </div>
+      )}
 
       {reading && (
         <p data-testid="status" role="status" className={styles.status}>
@@ -320,9 +505,14 @@ function EntryCard({ entry, editing, handlers }: { entry: Entry; editing: Editin
       {unread && <p data-testid="status" className={styles.status}><Icon name="repeat" /> Not read yet. Send it again.</p>}
       {problem && (
         <ProblemLine testId="failure" problem={problem}>
-          {problem.action === "try-sample"
+          {sample && (problem.action === "try-sample"
             ? <p>Showing a <strong>replayed sample</strong>: a saved real IRIS 5 run of this clip.</p>
-            : <p>Showing a <strong>replayed sample</strong> for now.</p>}
+            : <p>Showing a <strong>replayed sample</strong> for now.</p>)}
+          {recorded && problem.action === "try-sample" && (
+            <button type="button" className={styles.secondary} onClick={handlers.trySample}>
+              <Icon name="play" /> Try the sample — no camera needed
+            </button>
+          )}
         </ProblemLine>
       )}
 
@@ -371,9 +561,14 @@ function EntryCard({ entry, editing, handlers }: { entry: Entry; editing: Editin
       {(item.draft || held) && <ReadBackPanel entry={entry} handlers={handlers} />}
 
       <div className={styles.actions}>
-        {(reading || unread || problem?.action === "record-again") && (
+        {(reading || unread || problem?.action === "record-again") && (sample || ownClip) && (
           <button type="button" className={styles.secondary} onClick={() => handlers.sendAgain(id)}>
             <Icon name="repeat" /> Send again
+          </button>
+        )}
+        {recorded && (reading || unread || problem) && (
+          <button type="button" className={styles.secondary} onClick={() => handlers.recordAgain(id)}>
+            <Icon name="camera" /> Record again
           </button>
         )}
         {problem?.action === "skip" && (

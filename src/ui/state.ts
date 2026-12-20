@@ -1,6 +1,7 @@
 import type { ReadBackResult, RecogniseResult, RouteError, SampleId } from "../domain/api";
 import type { DraftReading, Model } from "../domain/drafts";
-import { reduceItem, type VisitItem } from "../domain/items";
+import { MAX_RUN_CLIPS } from "../domain/caps";
+import { reduceItem, type Clip, type VisitItem } from "../domain/items";
 import { sampleById } from "../samples/catalog";
 import { replays } from "../samples/replays";
 
@@ -20,9 +21,13 @@ export type ReadBackState =
   | { version: number; status: "ready"; model: string; generationId: string; expiresAt: number }
   | { version: number; status: "failed"; problem: Problem };
 
+// A clip the user recorded with their own camera; the video itself stays in memory only.
+export type Recording = { number: number; mimeType: string };
+
 export type Entry = {
   item: VisitItem;
-  sampleId: SampleId;
+  sampleId: SampleId | null;
+  recording: Recording | null;
   origin: Origin | null;
   basis: Basis;
   recognising: number | null;
@@ -30,7 +35,7 @@ export type Entry = {
   readBack: ReadBackState | null;
 };
 
-export type View = "home" | "items" | "card";
+export type View = "home" | "record" | "items" | "card";
 
 export type AppState = {
   schema: 1;
@@ -45,6 +50,8 @@ export type ChipSource = "draft" | Model;
 
 export type Action =
   | { type: "start-sample"; ids: readonly { itemId: string; sampleId: SampleId }[] }
+  | { type: "add-recording"; itemId: string; clip: Clip; mimeType: string }
+  | { type: "re-record"; itemId: string; clip: Clip; mimeType: string }
   | { type: "recognition-settled"; itemId: string; version: number; outcome: Outcome<RecogniseResult> }
   | { type: "send-again"; itemId: string }
   | { type: "skip"; itemId: string }
@@ -89,9 +96,10 @@ export function describeError(error: RouteError): { reason: string; detail: stri
 }
 
 function unreachable(status: number | null): { reason: string; detail: string } {
-  return status === null
-    ? { reason: "no connection to this service", detail: "network error" }
-    : { reason: "this service did not answer properly", detail: `HTTP ${status}` };
+  if (status === null) return { reason: "no connection to this service", detail: "network error" };
+  // The host refuses bodies over 4.5 MB with its own non-JSON 413 page.
+  if (status === 413) return { reason: "the clip is too large to send", detail: "HTTP 413" };
+  return { reason: "this service did not answer properly", detail: `HTTP ${status}` };
 }
 
 function problemFor(what: Problem["what"], outcome: Outcome<RecogniseResult | ReadBackResult>): Problem {
@@ -130,8 +138,16 @@ function settleRecognition(entry: Entry, version: number, outcome: Outcome<Recog
     return { ...entry, ...done, item: next, origin: { kind: "live", models: outcome.result.models }, basis: fresh, problem: null };
   }
 
-  // Live recognition failed for a bundled sample: show the saved real run instead, with the reason.
   const problem = problemFor("Live recognition", outcome);
+  if (!entry.sampleId) {
+    // Own recordings have no saved run; a reading that did come back is still shown, held with the reason.
+    const partial = outcome.kind === "result" && !outcome.result.ok ? outcome.result.comparison : null;
+    const next = partial ? reduceItem(item, { type: "draft-arrives", version, comparison: partial }) : item;
+    const origin = next === item || outcome.kind !== "result" ? entry.origin : { kind: "live" as const, models: outcome.result.models };
+    return { ...entry, ...done, item: next, origin, basis: next === item ? entry.basis : fresh, problem: { version, value: problem } };
+  }
+
+  // Live recognition failed for a bundled sample: show the saved real run instead, with the reason.
   const replay = replays[entry.sampleId];
   const next = reduceItem(item, { type: "draft-arrives", version, comparison: replay.comparison });
   return {
@@ -159,6 +175,7 @@ export function reduceApp(state: AppState, action: Action): AppState {
           type: "record", id: itemId, clip: { id: sampleId, durationSeconds: sampleById(sampleId).durationSeconds },
         }),
         sampleId,
+        recording: null,
         origin: null,
         basis: fresh,
         recognising: 1,
@@ -167,6 +184,32 @@ export function reduceApp(state: AppState, action: Action): AppState {
       }));
       return { ...state, view: "items", entries };
     }
+    case "add-recording": {
+      // Recording starts a new run unless the current one is already made of recordings.
+      const kept = state.entries.every(({ recording }) => recording) ? state.entries : [];
+      if (kept.length >= MAX_RUN_CLIPS) return state;
+      const number = Math.max(0, ...kept.map(({ recording }) => recording?.number ?? 0)) + 1;
+      const entry: Entry = {
+        item: reduceItem(undefined, { type: "record", id: action.itemId, clip: action.clip }),
+        sampleId: null,
+        recording: { number, mimeType: action.mimeType },
+        origin: null,
+        basis: fresh,
+        recognising: 1,
+        problem: null,
+        readBack: null,
+      };
+      return { ...state, entries: [...kept, entry] };
+    }
+    case "re-record":
+      return update(state, action.itemId, (entry) => {
+        if (!entry.recording) return entry;
+        const item = reduceItem(entry.item, { type: "re-sign", clip: action.clip });
+        return {
+          ...entry, item, recording: { ...entry.recording, mimeType: action.mimeType },
+          origin: null, basis: fresh, recognising: item.currentVersion, problem: null, readBack: null,
+        };
+      });
     case "recognition-settled":
       return update(state, action.itemId, (entry) => settleRecognition(entry, action.version, action.outcome));
     case "send-again":
@@ -250,9 +293,12 @@ export function restore(saved: unknown, appointmentDate: string): AppState {
   if (!state || state.schema !== 1 || !Array.isArray(state.entries)) return initialState(appointmentDate);
   const entries = state.entries.map((entry) => ({
     ...entry,
+    sampleId: entry.sampleId ?? null,
+    recording: entry.recording ?? null,
     recognising: null,
     readBack: entry.readBack?.status === "signing" ? null : entry.readBack,
   }));
-  const view = entries.length === 0 ? "home" : state.view ?? "items";
+  // The camera is never on after a reload, so a saved recorder view opens the items instead.
+  const view = entries.length === 0 ? "home" : state.view === "record" ? "items" : state.view ?? "items";
   return { schema: 1, view, appointmentDate: state.appointmentDate ?? appointmentDate, entries };
 }

@@ -1,6 +1,8 @@
 import { defineConfig, devices } from "@playwright/test";
 
 const baseURL = process.env.PREVIEW_URL;
+// A .y4m or .mjpeg file the browser serves as its camera; the remote run converts a sample clip into it.
+const fakeCamera = process.env.FAKE_CAMERA;
 
 export default defineConfig({
   testDir: "./e2e",
@@ -25,5 +27,10 @@ export default defineConfig({
     video: "off",
     screenshot: "off",
     ...devices["Desktop Chrome"],
+    launchOptions: {
+      args: fakeCamera
+        ? ["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", `--use-file-for-fake-video-capture=${fakeCamera}`]
+        : [],
+    },
   },
 });

@@ -8,14 +8,20 @@ function previewOrigin(): string {
   return new URL(url).origin;
 }
 
-function secretHeaders(): Record<string, string> {
-  const bypass = process.env.VERCEL_BYPASS;
+export function judgePasscode(): string {
   const passcode = process.env.JUDGE_PASSCODE;
-  if (!bypass || !passcode) throw new Error("VERCEL_BYPASS and JUDGE_PASSCODE must be set");
+  if (!passcode) throw new Error("JUDGE_PASSCODE must be set");
+  return passcode;
+}
+
+// Without the injected passcode the page's own x-judge-passcode header (or none) reaches the server.
+function secretHeaders(injectPasscode: boolean): Record<string, string> {
+  const bypass = process.env.VERCEL_BYPASS;
+  if (!bypass) throw new Error("VERCEL_BYPASS must be set");
   return {
     "x-vercel-protection-bypass": bypass,
     "x-vercel-set-bypass-cookie": "true",
-    "x-judge-passcode": passcode,
+    ...(injectPasscode ? { "x-judge-passcode": judgePasscode() } : {}),
   };
 }
 
@@ -25,22 +31,24 @@ export function isPreview(url: string | URL): boolean {
 
 // Redirects are handed back to the browser instead of being followed here, so the
 // secret headers can only ever reach the preview origin, never S3 or a login page.
-export async function fetchWithSecrets(route: Route) {
+export async function fetchWithSecrets(route: Route, injectPasscode = true) {
   const request = route.request();
   if (!isPreview(request.url())) throw new Error("refusing to attach secrets outside the preview origin");
   try {
-    return await route.fetch({ headers: { ...request.headers(), ...secretHeaders() }, maxRedirects: 0, timeout: 280_000 });
+    const headers = { ...request.headers(), ...secretHeaders(injectPasscode) };
+    return await route.fetch({ headers, maxRedirects: 0, timeout: 280_000 });
   } catch {
     // Playwright's own message lists every request header, secrets included, and would land in the report.
     throw new Error(`preview request failed: ${request.method()} ${new URL(request.url()).pathname}`);
   }
 }
 
-export const test = base.extend({
-  context: async ({ context }, provide) => {
+export const test = base.extend<{ injectPasscode: boolean }>({
+  injectPasscode: [true, { option: true }],
+  context: async ({ context, injectPasscode }, provide) => {
     await context.route((url) => isPreview(url), async (route) => {
       try {
-        await route.fulfill({ response: await fetchWithSecrets(route) });
+        await route.fulfill({ response: await fetchWithSecrets(route, injectPasscode) });
       } catch {
         // A request cut off by the page or by the end of a test is not a test failure.
         await route.abort().catch(() => undefined);
@@ -55,6 +63,7 @@ export const test = base.extend({
 
 export type Recognition = {
   ok: boolean;
+  pool?: "public" | "judge";
   version: number | null;
   sampleId: string | null;
   models: Record<"glance" | "gaze", { model: string; jobId: string | null }>;
@@ -67,6 +76,7 @@ export type Recognition = {
 
 export type ReadBack = {
   ok: boolean;
+  pool?: "public" | "judge";
   version: number | null;
   model: string;
   generationId: string | null;
@@ -75,13 +85,39 @@ export type ReadBack = {
 
 export type Seen<T> = { request: Request; response: Response; body: T; requestBody: Record<string, unknown> };
 
+// Recorded clips go up as multipart, which postDataJSON cannot read.
+function jsonBody(request: Request): Record<string, unknown> {
+  try {
+    return request.postDataJSON() ?? {};
+  } catch {
+    return {};
+  }
+}
+
+// Reads the text fields of a multipart upload; the clip bytes are skipped.
+export function formFields(request: Request): Record<string, string> {
+  const text = request.postDataBuffer()?.toString("latin1") ?? "";
+  const fields: Record<string, string> = {};
+  for (const match of text.matchAll(/name="([^"]+)"(?:; filename="([^"]*)")?\r\n(?:Content-Type: ([^\r]+)\r\n)?\r\n/g)) {
+    const [whole, name, filename, type] = match;
+    if (filename !== undefined) {
+      fields[`${name}.filename`] = filename;
+      fields[`${name}.type`] = type ?? "";
+    } else {
+      const start = (match.index ?? 0) + whole.length;
+      fields[name] = text.slice(start, text.indexOf("\r\n", start));
+    }
+  }
+  return fields;
+}
+
 export function collect<T>(page: Page, path: string): Seen<T>[] {
   const seen: Seen<T>[] = [];
   page.on("response", async (response) => {
     const request = response.request();
     if (request.method() !== "POST" || new URL(request.url()).pathname !== path) return;
     const body = await response.json().catch(() => null) as T | null;
-    if (body) seen.push({ request, response, body, requestBody: request.postDataJSON() ?? {} });
+    if (body) seen.push({ request, response, body, requestBody: jsonBody(request) });
   });
   return seen;
 }
