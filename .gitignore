@@ -47,3 +47,8 @@ coverage/
 
 # private notes
 .scratch/
+
+# playwright output
+/test-results/
+/playwright-report/
+/blob-report/

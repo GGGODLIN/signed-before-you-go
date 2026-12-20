@@ -1,0 +1,210 @@
+{
+  "appointment-three-oclock": {
+    "sampleId": "appointment-three-oclock",
+    "source": "replayed sample",
+    "recordedOn": "2026-12-20",
+    "models": {
+      "glance": {
+        "model": "iris.5.glance",
+        "jobId": "slrtx_84eece32e23e481b8209f04955cea507"
+      },
+      "gaze": {
+        "model": "iris.5.gaze",
+        "jobId": "slrtx_6141f0f029974717be494f6cfc96ab66"
+      }
+    },
+    "drafts": {
+      "glance": {
+        "text": "My doctor's appointment is at 2 o'clock, so I need an interpreter.",
+        "segments": [
+          {
+            "id": "seg_d873e71c9392412c99317ebe1ade5d88",
+            "start": 0.3,
+            "end": 3.2,
+            "text": "My doctor's appointment is at 2 o'clock, so I need an interpreter."
+          }
+        ],
+        "confidence": 0.942597406147592
+      },
+      "gaze": {
+        "text": "My doctor's appointment is at 2 o'clock, so I need an interpreter.",
+        "segments": [
+          {
+            "id": "seg_20ca8824b6a04d2ba03138ebcab2dbe4",
+            "start": 0.3,
+            "end": 3.2,
+            "text": "My doctor's appointment is at 2 o'clock, so I need an interpreter."
+          }
+        ],
+        "confidence": 0.942597406147592
+      }
+    },
+    "comparison": {
+      "ruleVersion": 1,
+      "readings": {
+        "glance": {
+          "text": "My doctor's appointment is at 2 o'clock, so I need an interpreter.",
+          "chips": [
+            {
+              "kind": "time",
+              "value": "2:00",
+              "start": 30,
+              "end": 39
+            }
+          ]
+        },
+        "gaze": {
+          "text": "My doctor's appointment is at 2 o'clock, so I need an interpreter.",
+          "chips": [
+            {
+              "kind": "time",
+              "value": "2:00",
+              "start": 30,
+              "end": 39
+            }
+          ]
+        }
+      },
+      "held": false,
+      "reason": null
+    }
+  },
+  "metformin-dose": {
+    "sampleId": "metformin-dose",
+    "source": "replayed sample",
+    "recordedOn": "2026-12-20",
+    "models": {
+      "glance": {
+        "model": "iris.5.glance",
+        "jobId": "slrtx_9f692636a84c4f9db3e980674852ef9d"
+      },
+      "gaze": {
+        "model": "iris.5.gaze",
+        "jobId": "slrtx_af022888067946bcb07823499e1eac54"
+      }
+    },
+    "drafts": {
+      "glance": {
+        "text": "I take metformin, 5 milligrams, twice a day.",
+        "segments": [
+          {
+            "id": "seg_d0032343fe4d4683af0a3211d93259dc",
+            "start": 0.3,
+            "end": 4.8,
+            "text": "I take metformin, 5 milligrams, twice a day."
+          }
+        ],
+        "confidence": 0.987010293758394
+      },
+      "gaze": {
+        "text": "I take metformin 500 milligrams twice a day.",
+        "segments": [
+          {
+            "id": "seg_7b02693c32a64613bcc85271dccd7b22",
+            "start": 0.3,
+            "end": 4.8,
+            "text": "I take metformin 500 milligrams twice a day."
+          }
+        ],
+        "confidence": 0.9912480325379954
+      }
+    },
+    "comparison": {
+      "ruleVersion": 1,
+      "readings": {
+        "glance": {
+          "text": "I take metformin, 5 milligrams, twice a day.",
+          "chips": [
+            {
+              "kind": "drug",
+              "value": "metformin",
+              "start": 7,
+              "end": 16
+            },
+            {
+              "kind": "number",
+              "value": "5",
+              "start": 18,
+              "end": 19
+            }
+          ]
+        },
+        "gaze": {
+          "text": "I take metformin 500 milligrams twice a day.",
+          "chips": [
+            {
+              "kind": "drug",
+              "value": "metformin",
+              "start": 7,
+              "end": 16
+            },
+            {
+              "kind": "number",
+              "value": "500",
+              "start": 17,
+              "end": 20
+            }
+          ]
+        }
+      },
+      "held": true,
+      "reason": "draft-disagreement"
+    }
+  },
+  "penicillin-allergy": {
+    "sampleId": "penicillin-allergy",
+    "source": "replayed sample",
+    "recordedOn": "2026-12-20",
+    "models": {
+      "glance": {
+        "model": "iris.5.glance",
+        "jobId": "slrtx_391e02cd472e4ed980486fc43fab2833"
+      },
+      "gaze": {
+        "model": "iris.5.gaze",
+        "jobId": "slrtx_87cf15d02d7c4b739756882318b33948"
+      }
+    },
+    "drafts": {
+      "glance": {
+        "text": "I'm allergic to penicillin.",
+        "segments": [
+          {
+            "id": "seg_a0eaf9d09d5d4fdd84c7708cc449bb67",
+            "start": 0.3,
+            "end": 2.133,
+            "text": "I'm allergic to penicillin."
+          }
+        ],
+        "confidence": 0.9388798328184152
+      },
+      "gaze": {
+        "text": "I'm allergic to penicillin.",
+        "segments": [
+          {
+            "id": "seg_a5556f4141d94986a3551e800c9ac57e",
+            "start": 0.3,
+            "end": 2.133,
+            "text": "I'm allergic to penicillin."
+          }
+        ],
+        "confidence": 0.9388798328184152
+      }
+    },
+    "comparison": {
+      "ruleVersion": 1,
+      "readings": {
+        "glance": {
+          "text": "I'm allergic to penicillin.",
+          "chips": []
+        },
+        "gaze": {
+          "text": "I'm allergic to penicillin.",
+          "chips": []
+        }
+      },
+      "held": false,
+      "reason": null
+    }
+  }
+}
