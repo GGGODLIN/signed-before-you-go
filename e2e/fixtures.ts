@@ -15,12 +15,11 @@ export function judgePasscode(): string {
 }
 
 // Without the injected passcode the page's own x-judge-passcode header (or none) reaches the server.
+// Leave VERCEL_BYPASS unset against production: it is public, and the run then proves no login is needed.
 function secretHeaders(injectPasscode: boolean): Record<string, string> {
   const bypass = process.env.VERCEL_BYPASS;
-  if (!bypass) throw new Error("VERCEL_BYPASS must be set");
   return {
-    "x-vercel-protection-bypass": bypass,
-    "x-vercel-set-bypass-cookie": "true",
+    ...(bypass ? { "x-vercel-protection-bypass": bypass, "x-vercel-set-bypass-cookie": "true" } : {}),
     ...(injectPasscode ? { "x-judge-passcode": judgePasscode() } : {}),
   };
 }

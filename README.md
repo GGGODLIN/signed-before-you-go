@@ -1,0 +1,100 @@
+# Signed Before You Go
+
+**Try it:** [signed-before-you-go.vercel.app](https://signed-before-you-go.vercel.app) — no sign-up, and the sample path needs no camera.
+
+An ASL-first Deaf patient signs, at home the night before, the few things their doctor must know: "my appointment is at three o'clock", "I take 500 mg of metformin", "I am allergic to penicillin". Each thing is its own short clip. IRIS 5 turns each clip into English, and the patient checks every line before it goes on a visit card they show at the front desk or in the exam room.
+
+The risky part of a medical message is the small details. "Three o'clock" turning into "2 o'clock", or "500 mg" into "5 mg", reads fine in English. So the app does not hand over the first translation it gets:
+
+- Each clip is read by **two IRIS 5 models** (`iris.5.glance` and `iris.5.gaze`) on the same uploaded file.
+- Numbers, times, dates and drug names are pulled out of each reading as chips next to the patient's own clip.
+- If the two readings disagree on any word or chip, or one of them fails, the line is **held**. Both readings are shown side by side, and the patient chooses one or edits it.
+- A signing avatar signs the English back in ASL, so the patient can check the meaning in their own language.
+- Only lines the patient has marked as checked, in their latest version, go on the card. If a line is re-signed or edited, it must be checked again.
+- The card opens with "I need an ASL interpreter" and says it is AI-drafted and checked by the patient.
+
+## Who it is for
+
+Deaf patients whose first language is ASL and who are about to see a hearing doctor. The card does not replace an interpreter. It gives the patient a checked, written version of what they came to say.
+
+## How to try it
+
+1. Open the link and choose **Try the sample**. Three short clips signed by Sign-Speak's avatar go to live IRIS 5. Reading takes about 30 seconds.
+2. Review each line. A held line shows both readings; pick one or edit it. Ask the avatar to sign a line back.
+3. Open the visit card.
+
+To sign yourself, choose **Record**. You see what is sent and where before the camera turns on. Camera only, no microphone; up to 3 clips of 10 seconds each.
+
+**Judges:** the submission form has a judge passcode. Entering it sends your requests to a quota kept for judges, so you can still record your own signing if public visitors have used up the public quota.
+
+Every reading carries a label saying where it came from: `live IRIS 5` with the model names and job ids, or `replayed sample` with the date of the saved run. A replay is shown only on the sample path, only when the live call fails (for example, the public quota is used up), and always with that label. A recorded clip is never replaced by a replay.
+
+## How it uses the Sign-Speak API
+
+All calls go from the app's server routes to `https://api.sign-speak.com/v1` with a secret key. The browser never sees a key.
+
+| Step | Endpoint | Purpose |
+|---|---|---|
+| Upload | `POST /files` (`purpose: input`), then `GET /files/{id}` until ready | One clip, recorded or a bundled sample |
+| Recognise | `POST /sign/translations` with `iris.5.glance`, and again with `iris.5.gaze`, both on the same `file_id`; then `GET /sign/translations/{id}` until done | Two English readings of the clip |
+| Clean up | `DELETE /files/{id}` | The uploaded clip is deleted as soon as both jobs finish |
+| Read back | `POST /sign/generations` with `slg.3.md` and the `default-female` avatar; then `GET /sign/generations/{id}` | The avatar signs the chosen English back |
+
+**Where IRIS 5 fits:** IRIS 5 does the recognition. The app's own logic runs after it: chip extraction, the two-model comparison and hold, item versions, the read-back check and the card.
+
+Spending is capped by Sign-Speak per-key quotas: a public key with a small quota serves everyone, and a judge key with a larger quota is used only after the judge passcode is accepted. A quota error falls back to a labelled replay instead of a broken screen.
+
+## What is new
+
+Everything in this repository was written during the submission period (the first commit is dated 2026-12-20). The only pre-existing parts are the `create-next-app` scaffold and the npm dependencies listed in `package.json`.
+
+The three sample clips in `public/samples/` were generated with Sign-Speak's avatar (`POST /sign/generations`). No real person's signing is in this repository or in the demo materials.
+
+## Privacy
+
+- Our server stores nothing. It relays each request to Sign-Speak with its key and keeps no clip, draft or card ([decision record](/openspec/decisions/0001-health-content-stays-on-device.md)).
+- Lines, drafts, versions and the card are kept in your browser (IndexedDB) on your device. A recorded clip's video is kept in the open tab only; after a reload you record again to replay it.
+- Each clip uploaded for recognition is deleted with the same key right after both jobs finish.
+- Sign-Speak may still keep a deleted file's bytes for up to **14 days**, and keeps job results and media for **30 days**.
+- The judge passcode is kept in the tab only and is never saved.
+
+## Limits
+
+- So far it has been tested only with avatar-generated signing and synthetic camera input. **No Deaf testers have used it yet.** Real signing will vary more than the avatar does.
+- English output only. Up to 3 clips per run, 10 seconds each.
+- The card is a communication aid, not medical advice or a medical record.
+- When the public quota runs out, the sample path shows labelled replays instead of live readings, and recording needs the judge passcode.
+
+## Run it yourself
+
+Requirements: Node 22 and a Sign-Speak API key.
+
+```bash
+npm ci
+# Set these in your shell or in a local env file that git ignores:
+#   SIGN_SPEAK_KEY_PUBLIC  key used by default
+#   SIGN_SPEAK_KEY_JUDGE   key used when the judge passcode matches
+#   JUDGE_PASSCODE         any string you choose
+npm run dev
+```
+
+Checks:
+
+```bash
+npm run typecheck
+npx vitest run src/domain/domain.test.ts   # one test file at a time
+```
+
+The browser suites in `e2e/` call the live API and spend real credit. Point them at a deployment with `PREVIEW_URL=<url> JUDGE_PASSCODE=<passcode> npx playwright test`. Add `VERCEL_BYPASS=<secret>` only for a protected preview deployment.
+
+## Project layout
+
+- `src/domain/` — chip extraction, the two-model comparison, item versions and limits (pure functions with unit and property tests)
+- `src/server/` — the Sign-Speak client and the route support code
+- `src/app/api/recognise`, `src/app/api/read-back` — the two server routes
+- `src/ui/` — the app screens, the recorder and browser storage
+- `src/samples/` — the sample catalogue and saved real runs used for labelled replays
+
+## Licence
+
+[MIT](/LICENSE)
