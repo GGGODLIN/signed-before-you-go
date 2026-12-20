@@ -269,7 +269,7 @@ test.describe("self-recorded clips", () => {
       expect(stored.includes("000000000000")).toBe(false);
       expect(await page.evaluate(() => JSON.stringify(localStorage) + document.cookie)).not.toContain("000000000000");
       await page.reload();
-      await page.getByRole("button", { name: /home/i }).click();
+      await page.getByRole("button", { name: /^home$/i }).click();
       await expect(page.getByTestId("judge-passcode")).toHaveValue("");
       writeEvidence("05-wrong-passcode", { sentHeader: "000000000000", pool: result.pool, jobIds: result.models });
     } finally {
