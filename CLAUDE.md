@@ -1,8 +1,8 @@
 # IRIS 5 Hackathon: Build with Sign-Speak — contest entry
 
-Contest entry repo (no ownership block: contest repos are excluded). Private notes, probes and official page copies live in the gitignored `.scratch/iris5/`.
+Contest entry repo (no ownership block: contest repos are excluded). Private working notes are kept out of this repository.
 
-## Contest facts (official rules, copy in `.scratch/iris5/probe/rules.md`)
+## Contest facts ([official rules](https://www.sign-speak.com/hackathon/rules))
 
 - Deadline: 2026-12-31 23:59 ET = **2027-01-01 12:59 Taipei**. Registration closes at the same time.
 - **One submission, final once sent** (rules §5). After that only a broken link or infringing material may be fixed. No resubmission, no "latest wins". Check everything before sending.
