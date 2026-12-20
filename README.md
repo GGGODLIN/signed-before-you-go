@@ -8,7 +8,7 @@ The risky part of a medical message is the small details. "Three o'clock" turnin
 
 - Each clip is read by **two IRIS 5 models** (`iris.5.glance` and `iris.5.gaze`) on the same uploaded file.
 - Numbers, times, dates and drug names are pulled out of each reading as chips next to the patient's own clip.
-- If the two readings disagree on any word or chip, or one of them fails, the line is **held**. The readings that arrived are shown side by side, and the patient chooses one or edits it.
+- If the two readings still differ in any word or value after normalising (so "three o'clock" and "3 o'clock" count as the same), or one of them fails, the line is **held**. The readings that arrived are shown side by side, and the patient chooses one or edits it.
 - A signing avatar signs the English back in ASL, so the patient can check the meaning in their own language.
 - Only lines the patient has marked as checked, in their latest version, go on the card. If a line is re-signed or edited, it must be checked again.
 - The card opens with "I need an ASL interpreter" and says it is AI-drafted and checked by the patient.
@@ -27,7 +27,7 @@ To sign yourself, choose **Record**. You see what is sent and where before the c
 
 **Judges:** the submission form has a judge passcode. Entering it sends your requests to a quota kept for judges, so you can still record your own signing if public visitors have used up the public quota.
 
-Every reading carries a label saying where it came from: `live IRIS 5` with the model names and, when Sign-Speak returns them, the job ids, or `replayed sample` with the date of the saved run. A replay is shown only on the sample path, only when the live call fails (for example, the public quota is used up), and always with that label. A recorded clip is never replaced by a replay.
+Every reading carries a label saying where it came from: `live IRIS 5` with the model names and, when Sign-Speak returns them, the job ids, or `replayed sample` with the date of the saved run. A replay is shown only for a sample's recognition, only when that live call fails (for example, the public quota is used up), and always with that label; a failed avatar read-back shows its own message instead. A recorded clip is never replaced by a replay.
 
 ## How it uses the Sign-Speak API
 
@@ -37,12 +37,12 @@ All calls go from the app's server routes to `https://api.sign-speak.com/v1` wit
 |---|---|---|
 | Upload | `POST /files` (`purpose: input`), then `GET /files/{id}` until ready | One clip, recorded or a bundled sample |
 | Recognise | `POST /sign/translations` with `iris.5.glance`, and again with `iris.5.gaze`, both on the same `file_id`; then `GET /sign/translations/{id}` until done | Two English readings of the clip |
-| Clean up | `DELETE /files/{id}` | The app asks Sign-Speak to delete the uploaded clip as soon as both jobs finish; if deletion cannot be confirmed, the item says so |
+| Clean up | `DELETE /files/{id}` | When the recognition request ends (including after a failure or timeout once the upload succeeded), the app asks Sign-Speak to delete the clip; if deletion cannot be confirmed, the item says so |
 | Read back | `POST /sign/generations` with `slg.3.md` and the `default-female` avatar; then `GET /sign/generations/{id}` | The avatar signs the chosen English back |
 
 **Where IRIS 5 fits:** IRIS 5 does the recognition. The app's own logic runs after it: chip extraction, the two-model comparison and hold, item versions, the read-back check and the card.
 
-Spending is capped by Sign-Speak per-key quotas: a public key with a small quota serves everyone, and a judge key with a larger quota is used only after the judge passcode is accepted. On the sample path, a quota error falls back to a labelled replay instead of a broken screen; a recorded clip is never replaced by a replay.
+Public use and judge use draw on separate Sign-Speak per-key quotas: a public key with a small quota serves everyone, and a judge key with a larger quota is used only after the judge passcode is accepted. For a sample's recognition, a quota error falls back to a labelled replay instead of a broken screen; a recorded clip is never replaced by a replay.
 
 ## What is new
 
@@ -54,7 +54,7 @@ The three sample clips in `public/samples/` were generated with Sign-Speak's ava
 
 - The app keeps no clip, draft or card on its server. Its routes relay each request to Sign-Speak with the key and write nothing to storage ([decision record](/openspec/decisions/0001-health-content-stays-on-device.md)).
 - Lines, drafts, versions and the card are kept in your browser (IndexedDB) on your device. A recorded clip's video is kept in the open tab only; after a reload you record again to replay it.
-- We ask Sign-Speak to delete each uploaded clip with the same key after both recognition jobs finish. If we cannot confirm deletion, the item says so.
+- We ask Sign-Speak to delete each uploaded clip with the same key when its recognition request ends, including after a failure or timeout. If we cannot confirm deletion, the item says so.
 - English text, including your edits, is sent to Sign-Speak to make the signing-avatar video.
 - Sign-Speak may still keep a deleted file's bytes for up to **14 days** ([Delete a file](https://docs.sign-speak.com/api-reference/files/delete-a-file)), and keeps job results and media for **30 days** ([Jobs](https://docs.sign-speak.com/guides/jobs)).
 - The judge passcode is kept in the tab only and is never saved.
