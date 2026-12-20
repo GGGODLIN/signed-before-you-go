@@ -41,6 +41,8 @@ function isUpload(request: Request): boolean {
 
 // The value reaches the page through a binding, so it never appears as a Playwright call argument in reports.
 async function enterJudgePasscode(page: Page) {
+  // The home screen renders only after saved state loads from IndexedDB, which can finish after goto resolves.
+  await expect(page.getByTestId("judge-passcode")).toBeVisible();
   await page.evaluate(async () => {
     const input = document.querySelector<HTMLInputElement>("[data-testid=judge-passcode]");
     if (!input) throw new Error("no judge passcode field");
