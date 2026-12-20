@@ -33,6 +33,10 @@ function words(text: string): string[] {
   return text.toLowerCase().replace(/['’]/g, "").split(/[\p{P}\s]+/u).filter(Boolean);
 }
 
+export function isUsableDraft(text: string | undefined): text is string {
+  return text !== undefined && words(text).length > 0;
+}
+
 function normalizedDraft({ text, chips }: DraftReading): string[] {
   const tokens: string[] = [];
   let end = 0;
@@ -46,19 +50,22 @@ function normalizedDraft({ text, chips }: DraftReading): string[] {
 
 export function compareDrafts(drafts: Readonly<Partial<Record<Model, ModelDraft>>>): DraftComparison {
   const readings: Partial<Record<Model, DraftReading>> = {};
+  let emptyDraft = false;
   for (const model of ["glance", "gaze"] as const) {
     const draft = drafts[model];
-    if (draft?.status === "ready") readings[model] = analyzeDraft(draft.text);
+    if (draft?.status !== "ready") continue;
+    if (isUsableDraft(draft.text)) readings[model] = analyzeDraft(draft.text);
+    else emptyDraft = true;
   }
   const result = { ruleVersion: KEY_VALUE_RULE_VERSION, readings };
   if (drafts.glance?.status === "failed" || drafts.gaze?.status === "failed") {
     return { ...result, held: true, reason: "model-failed" };
   }
+  if (emptyDraft) return { ...result, held: true, reason: "empty-draft" };
   if (!readings.glance || !readings.gaze) return { ...result, held: true, reason: "model-missing" };
 
   const glance = normalizedDraft(readings.glance);
   const gaze = normalizedDraft(readings.gaze);
-  if (glance.length === 0 || gaze.length === 0) return { ...result, held: true, reason: "empty-draft" };
   if (glance.length !== gaze.length || glance.some((token, index) => token !== gaze[index])) {
     return { ...result, held: true, reason: "draft-disagreement" };
   }

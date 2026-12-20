@@ -11,7 +11,7 @@ type ActionCode = Extract<CapResult, { ok: false }>["reason"]
   | "invalid-request" | "invalid-sample" | "clip-too-large" | "missing-pool-key"
   | "timeout" | "insufficient-credits" | "quota-exceeded" | "rate-limited"
   | "provider-unavailable" | "job-failed" | "upstream-shape" | "upstream-rejected"
-  | "unsupported-media" | "no-signing-recognised";
+  | "unsupported-media" | "no-signing-recognised" | "read-back-too-long" | "request-too-large";
 
 export type RouteError = {
   code: ActionCode;
@@ -47,7 +47,7 @@ export type RecogniseResult = RecogniseReceipt & (
   | { ok: false; error: RouteError; comparison: DraftComparison | null }
 );
 
-export type ReadBackAsset = { url: string; durationSeconds: number; expiresAt: number };
+export type ReadBackAsset = { url: string; durationSeconds: number | null; expiresAt: number };
 
 export type ReadBackResult = { source: "live"; pool: Pool; model: string } & (
   | ({ ok: true; version: number; generationId: string } & ReadBackAsset)

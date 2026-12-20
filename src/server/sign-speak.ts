@@ -56,14 +56,14 @@ export function decodeTranslation(response: unknown, status: number): Translatio
   return { text, confidence, segments: decodedSegments, upstreamStatus: status };
 }
 
-function decodeGeneration(body: Record<string, unknown>, status: number): ReadBackAsset {
+export function decodeGeneration(body: Record<string, unknown>, status: number): ReadBackAsset {
   const { url, duration_sec: durationSeconds, expires_at: expiresAt } = asRecord(body.output) ?? {};
   if (typeof url !== "string" || !URL.canParse(url) || new URL(url).protocol !== "https:"
-    || typeof durationSeconds !== "number" || durationSeconds <= 0
+    || (durationSeconds !== undefined && (typeof durationSeconds !== "number" || !Number.isFinite(durationSeconds) || durationSeconds <= 0))
     || typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt)) {
     throw shapeError(status);
   }
-  return { url, durationSeconds, expiresAt };
+  return { url, durationSeconds: durationSeconds ?? null, expiresAt };
 }
 
 async function waitForPoll(signal: AbortSignal) {

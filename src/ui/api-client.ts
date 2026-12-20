@@ -3,8 +3,12 @@ import type { Outcome } from "./state";
 
 // The passcode only ever rides on this site's own /api requests.
 async function post<Result>(path: string, body: object | FormData, passcode: string): Promise<Outcome<Result>> {
-  const headers: Record<string, string> = body instanceof FormData ? {} : { "content-type": "application/json" };
-  if (passcode.trim()) headers["x-judge-passcode"] = passcode.trim();
+  const headers = new Headers(body instanceof FormData ? undefined : { "content-type": "application/json" });
+  try {
+    if (passcode.trim()) headers.set("x-judge-passcode", passcode.trim());
+  } catch {
+    // A passcode the browser cannot put in a header is still a public-pool request.
+  }
   let response: Response;
   try {
     response = await fetch(path, {

@@ -1,5 +1,5 @@
 import type { Model } from "../domain/drafts";
-import type { Basis, Entry, Origin, ReadBackState } from "./state";
+import { readBackPlan, type Basis, type Entry, type Origin, type ReadBackState } from "./state";
 
 export const LIVE_INPUT = "pre-recorded input · live IRIS 5";
 export const LIVE_RECORDING = "your recording · live IRIS 5";
@@ -26,8 +26,7 @@ export function draftLabel(entry: Entry): string {
 }
 
 export function readBackLabel(entry: Entry, readBack: Extract<ReadBackState, { status: "ready" }>): string {
-  const base = entry.item.draft ? draftLabel(entry) : entry.origin
-    ? originParts(entry.origin, entry, ["glance", "gaze"]).join(" · ")
-    : "source unknown";
-  return `${base} · avatar read-back · ${readBack.model} · ${readBack.generationId}`;
+  const readings = readBack.readings ?? readBackPlan(entry)?.readings ?? [];
+  const parts = entry.origin ? [...originParts(entry.origin, entry, readings), ...basisParts(entry.basis)] : ["source unknown"];
+  return `${parts.join(" · ")} · avatar: live · ${readBack.model} · ${readBack.generationId}`;
 }

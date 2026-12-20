@@ -54,7 +54,8 @@ The three sample clips in `public/samples/` were generated with Sign-Speak's ava
 
 - Our server stores nothing. It relays each request to Sign-Speak with its key and keeps no clip, draft or card ([decision record](/openspec/decisions/0001-health-content-stays-on-device.md)).
 - Lines, drafts, versions and the card are kept in your browser (IndexedDB) on your device. A recorded clip's video is kept in the open tab only; after a reload you record again to replay it.
-- Each clip uploaded for recognition is deleted with the same key right after both jobs finish.
+- We ask Sign-Speak to delete each uploaded clip with the same key after both recognition jobs finish. If we cannot confirm deletion, the item says so.
+- English text, including your edits, is sent to Sign-Speak to make the signing-avatar video.
 - Sign-Speak may still keep a deleted file's bytes for up to **14 days**, and keeps job results and media for **30 days**.
 - The judge passcode is kept in the tab only and is never saved.
 
@@ -85,7 +86,7 @@ npm run typecheck
 npx vitest run src/domain/domain.test.ts   # one test file at a time
 ```
 
-The browser suites in `e2e/` call the live API and spend real credit. Point them at a deployment with `PREVIEW_URL=<url> JUDGE_PASSCODE=<passcode> npx playwright test`. Add `VERCEL_BYPASS=<secret>` only for a protected preview deployment.
+The browser suites in `e2e/` call the live API and spend real credit. Point them at a deployment with `PREVIEW_URL=<url> JUDGE_PASSCODE=<passcode> npx playwright test`. Add `VERCEL_BYPASS=<secret>` only for a protected preview deployment. Set `FAKE_CAMERA` to a readable synthetic `.y4m` or `.mjpeg` file for the self-record tests.
 
 ## Project layout
 

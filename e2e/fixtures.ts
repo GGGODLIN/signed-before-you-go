@@ -1,4 +1,5 @@
-import { test as base, expect, type Page, type Request, type Response, type Route } from "@playwright/test";
+import { accessSync, constants, statSync } from "node:fs";
+import { test as base, expect, type Locator, type Page, type Request, type Response, type Route } from "@playwright/test";
 
 export { expect };
 
@@ -81,6 +82,28 @@ export type ReadBack = {
   generationId: string | null;
   url?: string;
 };
+
+export function requireFakeCamera() {
+  const path = process.env.FAKE_CAMERA;
+  try {
+    if (path && statSync(path).isFile()) {
+      accessSync(path, constants.R_OK);
+      return;
+    }
+  } catch {
+    // Do not report machine-specific paths in test artifacts.
+  }
+  throw new Error("Set FAKE_CAMERA to a readable synthetic camera file before running self-record tests.");
+}
+
+export async function expectReadBackVideo(video: Locator, result: ReadBack | undefined) {
+  const id = result?.generationId ?? "none";
+  expect(result?.ok ?? false, `read-back succeeded (generation ${id})`).toBe(true);
+  const url = result?.url;
+  await expect.poll(async () => Boolean(url) && await video.getAttribute("src") === url, {
+    message: `video matches the asset for generation ${id}`,
+  }).toBe(true);
+}
 
 export type Seen<T> = { request: Request; response: Response; body: T; requestBody: Record<string, unknown> };
 

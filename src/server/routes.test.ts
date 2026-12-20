@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { POST as readBack } from "../app/api/read-back/route";
 import { POST as recognise } from "../app/api/recognise/route";
-import { createProvider, decodeTranslation, ProviderError, type Provider } from "./sign-speak";
+import { createProvider, decodeGeneration, decodeTranslation, ProviderError, type Provider } from "./sign-speak";
 
 vi.mock(import("./sign-speak"), async (importOriginal) => ({
   ...await importOriginal(),
@@ -42,10 +42,10 @@ function jsonRequest(path: string, body: object, code?: string) {
   });
 }
 
-function clipRequest({ code, duration = "10", count = "3", version = "7" }:
-  { code?: string; duration?: string; count?: string; version?: string } = {}) {
+function clipRequest({ code, duration = "10", count = "3", version = "7", type = "video/webm", bytes = 4 }:
+  { code?: string; duration?: string; count?: string; version?: string; type?: string; bytes?: number } = {}) {
   const form = new FormData();
-  form.set("clip", new File([new Uint8Array(4)], "clip.webm", { type: "video/webm" }));
+  form.set("clip", new File([new Uint8Array(bytes)], "clip", { type }));
   form.set("durationSeconds", duration);
   form.set("clipCount", count);
   form.set("version", version);
@@ -207,6 +207,23 @@ it.each([
   expect(fake.upload).toHaveBeenCalledTimes(code ? 0 : 1);
 });
 
+it.each([
+  { type: "video/webm", bytes: 4_000_000, status: 200 },
+  { type: "video/webm;codecs=vp9", bytes: 4, status: 200 },
+  { type: "video/mp4; codecs=avc1", bytes: 4, status: 200 },
+  { type: "text/plain", bytes: 4, status: 422, code: "unsupported-media" },
+  { type: "video/webm", bytes: 4_000_001, status: 413, code: "clip-too-large" },
+])("checks clip type $type and size $bytes before upload", async ({ type, bytes, status, code }) => {
+  const response = await recognise(clipRequest({ type, bytes }));
+  expect(response.status).toBe(status);
+  if (code) {
+    expect(await response.json()).toMatchObject({ error: { code, action: "record-again" } });
+    expect(fake.upload).not.toHaveBeenCalled();
+  } else {
+    expect(fake.upload).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ size: bytes }), expect.any(AbortSignal));
+  }
+});
+
 it("enforces the same run count on the sample path", async () => {
   const response = await recognise(sampleRequest(undefined, { clipCount: 4 }));
   expect(response.status).toBe(400);
@@ -229,6 +246,26 @@ it.each([
     ok: false, error: expected, cleanup: { status: "deleted" }, comparison: { reason: "model-failed" },
   });
   expect(fake.deleteFile).toHaveBeenCalledWith(fileId, expect.any(AbortSignal));
+});
+
+it.each([
+  { limited: "gaze", status: 429, upstreamCode: "quota_exceeded", code: "quota-exceeded" },
+  { limited: "glance", status: 402, upstreamCode: "insufficient_credits", code: "insufficient-credits" },
+])("offers the sample for $limited $code when the other model fails", async ({ limited, status, upstreamCode, code }) => {
+  fake.startTranslation.mockImplementation(async (model) => {
+    if (model === limited) throw new ProviderError("http", status, upstreamCode);
+    return {
+      id: `job_${model}`, model: `iris.5.${model}`,
+      wait: async () => { throw new ProviderError("job", 200, "inference_failed"); },
+    };
+  });
+  const other = limited === "glance" ? "gaze" : "glance";
+  const response = await recognise(clipRequest());
+  expect(response.status).toBe(status);
+  expect(await response.json()).toMatchObject({
+    error: { code, action: "try-sample", upstreamCode },
+    models: { [limited]: { error: { code } }, [other]: { error: { code: "job-failed" } } },
+  });
 });
 
 it("keeps the successful reading and both job ids when another job fails", async () => {
@@ -300,7 +337,7 @@ it("reports deletion failure independently of successful recognition", async () 
   });
 });
 
-it.each(["", "  \n  "])("maps completed empty translation (%j) to no signing recognised", async (text) => {
+it.each(["", "  \n  ", "..."])("maps completed empty translation (%j) to no signing recognised", async (text) => {
   fake.startTranslation.mockResolvedValueOnce({
     id: "job_blank", model: "iris.5.glance",
     wait: async () => decodeTranslation({ text, segments: [], confidence: null }, 200),
@@ -315,6 +352,7 @@ it.each(["", "  \n  "])("maps completed empty translation (%j) to no signing rec
   });
   expect(result.drafts.glance).toBeUndefined();
   expect(result.drafts.gaze.text).toBe(draft.text);
+  expect(result.comparison.readings).toEqual({ gaze: expect.objectContaining({ text: draft.text }) });
 });
 
 it.each(["text", "segments", "confidence"] as const)("reports missing %s as an upstream shape error", async (field) => {
@@ -356,6 +394,50 @@ it("returns live job ids, raw draft fields and the server's disagreement and key
 });
 
 describe("read-back", () => {
+  it.each([
+    { fields: {}, status: 200, durationSeconds: null },
+    { fields: { duration_sec: 4.85 }, status: 200, durationSeconds: 4.85 },
+    { fields: { duration_sec: 0 }, status: 502 },
+    { fields: { duration_sec: Infinity }, status: 502 },
+    { fields: { duration_sec: null }, status: 502 },
+  ])("validates optional generation duration ($fields)", async ({ fields, status, durationSeconds }) => {
+    fake.startGeneration.mockResolvedValueOnce({
+      id: "gen_fixture", model: "slg.3.md",
+      wait: async () => decodeGeneration({
+        output: { file_id: "asset_fixture", url: generation.url, expires_at: generation.expiresAt, ...fields },
+      }, 200),
+    });
+    const response = await readBack(readBackRequest());
+    expect(response.status).toBe(status);
+    expect(await response.json()).toMatchObject(status === 200
+      ? { ok: true, generationId: "gen_fixture", durationSeconds }
+      : { ok: false, error: { code: "upstream-shape" } });
+  });
+
+  it("accepts 2,000 characters and refuses longer read-back text before generation", async () => {
+    const text = "x".repeat(2_000);
+    expect((await readBack(readBackRequest(undefined, { text }))).status).toBe(200);
+    expect(fake.startGeneration).toHaveBeenCalledExactlyOnceWith(text, expect.any(AbortSignal));
+    fake.startGeneration.mockClear();
+    const response = await readBack(readBackRequest(undefined, { text: `${text}x` }));
+    expect(response.status).toBe(422);
+    expect(await response.json()).toMatchObject({ error: { code: "read-back-too-long" } });
+    expect(fake.startGeneration).not.toHaveBeenCalled();
+  });
+
+  it("rejects a read-back JSON body beyond 16 KiB before generation", async () => {
+    const payload = JSON.stringify({ text: draft.text, requestedVersion: 7, currentVersion: 7 });
+    const atLimit = payload.padEnd(16 * 1024);
+    const request = (body: string) => new Request("http://localhost/api/read-back", { method: "POST", body });
+    expect((await readBack(request(atLimit))).status).toBe(200);
+    expect(fake.startGeneration).toHaveBeenCalledExactlyOnceWith(draft.text, expect.any(AbortSignal));
+    fake.startGeneration.mockClear();
+    const response = await readBack(request(`${atLimit} `));
+    expect(response.status).toBe(413);
+    expect(await response.json()).toMatchObject({ error: { code: "request-too-large" } });
+    expect(fake.startGeneration).not.toHaveBeenCalled();
+  });
+
   it("refuses a stale requested version before contacting the provider", async () => {
     const response = await readBack(readBackRequest(undefined, { requestedVersion: 6 }));
     expect(response.status).toBe(409);

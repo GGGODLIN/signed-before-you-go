@@ -1,13 +1,15 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { MAX_CLIP_SECONDS, MAX_RUN_CLIPS } from "../domain/caps";
 import type { RecordedClip } from "./api-client";
 import { Icon } from "./icons";
 import styles from "./sample-app.module.css";
 
-// Stops just before the server's 10-second cap so the measured length never goes over it.
-const STOP_AFTER_MS = MAX_CLIP_SECONDS * 1000 - 100;
+const MAX_CLIP_MS = MAX_CLIP_SECONDS * 1000;
+// Leave room for timer jitter and the final stop event without relaxing the server's duration cap.
+const STOP_AFTER_MS = MAX_CLIP_MS - 100;
+const STOP_EVENT_GRACE_MS = 250;
 // 640×480 at about 1 Mbps keeps a 10-second clip near 1.25 MB, far under the host's 4.5 MB body limit.
 const VIDEO = { width: { ideal: 640 }, height: { ideal: 480 } };
 const BITS_PER_SECOND = 1_000_000;
@@ -37,13 +39,14 @@ type RecorderProps = {
   again: number | null;
   notice: ReactNode;
   onConsent: () => void;
+  onStarted: () => void;
   onRecorded: (clip: RecordedClip) => number | null;
   onTrySample: () => void;
   onBack: () => void;
   onItems: () => void;
 };
 
-export function Recorder({ consented, clipCount, again, notice, onConsent, onRecorded, onTrySample, onBack, onItems }: RecorderProps) {
+export function Recorder({ consented, clipCount, again, notice, onConsent, onStarted, onRecorded, onTrySample, onBack, onItems }: RecorderProps) {
   return (
     <main className={styles.shell}>
       <nav className={styles.bar} aria-label="Recording">
@@ -51,7 +54,7 @@ export function Recorder({ consented, clipCount, again, notice, onConsent, onRec
       </nav>
       {notice}
       {consented
-        ? <CameraPanel clipCount={clipCount} again={again} onRecorded={onRecorded} onTrySample={onTrySample} onItems={onItems} />
+        ? <CameraPanel clipCount={clipCount} again={again} onStarted={onStarted} onRecorded={onRecorded} onTrySample={onTrySample} onItems={onItems} />
         : <Consent onConsent={onConsent} onBack={onBack} />}
     </main>
   );
@@ -64,7 +67,8 @@ function Consent({ onConsent, onBack }: { onConsent: () => void; onBack: () => v
       <ul className={styles.facts}>
         <li><Icon name="film" /><span>Each clip you record is sent to <strong>Sign-Speak</strong>, where two IRIS 5 models read it.</span></li>
         <li><Icon name="lock" /><span>This service stores nothing. Your items and card stay only in this browser.</span></li>
-        <li><Icon name="trash" /><span>The clip is deleted at Sign-Speak right after reading. Sign-Speak may keep the deleted bytes for up to 14 days and the reading results for up to 30 days.</span></li>
+        <li><Icon name="trash" /><span>We ask Sign-Speak to delete the clip after reading. Sign-Speak may keep deleted bytes for up to 14 days and results for up to 30 days.</span></li>
+        <li><Icon name="avatar" /><span>The English text, including your edits, goes to Sign-Speak to make the signing-avatar video.</span></li>
         <li><Icon name="camera" /><span>Camera only — no microphone. Each clip stops at 10 seconds, up to 3 clips.</span></li>
       </ul>
       <div className={styles.row}>
@@ -75,9 +79,9 @@ function Consent({ onConsent, onBack }: { onConsent: () => void; onBack: () => v
   );
 }
 
-type CameraPanelProps = Pick<RecorderProps, "clipCount" | "again" | "onRecorded" | "onTrySample" | "onItems">;
+type CameraPanelProps = Pick<RecorderProps, "clipCount" | "again" | "onStarted" | "onRecorded" | "onTrySample" | "onItems">;
 
-function CameraPanel({ clipCount, again, onRecorded, onTrySample, onItems }: CameraPanelProps) {
+function CameraPanel({ clipCount, again, onStarted, onRecorded, onTrySample, onItems }: CameraPanelProps) {
   const [camera, setCamera] = useState<Camera>({ status: "starting" });
   const [attempt, setAttempt] = useState(0);
   const [recording, setRecording] = useState(false);
@@ -86,88 +90,140 @@ function CameraPanel({ clipCount, again, onRecorded, onTrySample, onItems }: Cam
   const preview = useRef<HTMLVideoElement>(null);
   const stream = useRef<MediaStream | null>(null);
   const recorder = useRef<MediaRecorder | null>(null);
-  const timers = useRef<number[]>([]);
+  const stopCurrent = useRef<(() => void) | null>(null);
+  const timers = useRef<{ tick: number; stop: number } | null>(null);
   const report = useRef(onRecorded);
-  useEffect(() => {
+  useLayoutEffect(() => {
     report.current = onRecorded;
   });
 
+  const clearTimers = useCallback(() => {
+    if (!timers.current) return;
+    window.clearInterval(timers.current.tick);
+    window.clearTimeout(timers.current.stop);
+    timers.current = null;
+  }, []);
+
+  const disposeRecording = useCallback(() => {
+    clearTimers();
+    const active = recorder.current;
+    recorder.current = null;
+    stopCurrent.current = null;
+    if (!active) return;
+    // Even an inactive recorder can still have a queued stop event.
+    active.ondataavailable = null;
+    active.onstop = null;
+    active.onerror = null;
+    if (active.state !== "inactive") {
+      try { active.stop(); } catch { /* the camera may have already stopped */ }
+    }
+  }, [clearTimers]);
+
+  const releaseCamera = useCallback(() => {
+    stream.current?.getTracks().forEach((track) => track.stop());
+    stream.current = null;
+  }, []);
+
+  const failRecording = useCallback(() => {
+    disposeRecording();
+    releaseCamera();
+    setRecording(false);
+    setSaved(null);
+    setCamera({ status: "blocked", reason: "failed" });
+  }, [disposeRecording, releaseCamera]);
+
+  useLayoutEffect(() => disposeRecording, [disposeRecording]);
   useEffect(() => {
     let cancelled = false;
+    let track: MediaStreamTrack | undefined;
     const devices = typeof navigator === "undefined" ? undefined : navigator.mediaDevices;
-    if (!devices?.getUserMedia) {
-      queueMicrotask(() => setCamera({ status: "blocked", reason: "failed" }));
-      return;
+    if (!devices?.getUserMedia || typeof MediaRecorder !== "function") {
+      queueMicrotask(() => { if (!cancelled) failRecording(); });
+    } else {
+      void Promise.resolve().then(() => devices.getUserMedia({ video: VIDEO, audio: false })).then((media) => {
+        if (cancelled) {
+          media.getTracks().forEach((track) => track.stop());
+          return;
+        }
+        stream.current = media;
+        [track] = media.getVideoTracks();
+        if (track?.readyState !== "live") {
+          failRecording();
+          return;
+        }
+        track.addEventListener("ended", failRecording, { once: true });
+        if (preview.current) preview.current.srcObject = media;
+        setCamera({ status: "live" });
+      }, (error: unknown) => {
+        if (!cancelled) setCamera({ status: "blocked", reason: blockedReason(error) });
+      });
     }
-    devices.getUserMedia({ video: VIDEO, audio: false }).then((media) => {
-      if (cancelled) {
-        media.getTracks().forEach((track) => track.stop());
-        return;
-      }
-      stream.current = media;
-      if (preview.current) preview.current.srcObject = media;
-      setCamera({ status: "live" });
-    }, (error: unknown) => {
-      if (!cancelled) setCamera({ status: "blocked", reason: blockedReason(error) });
-    });
     return () => {
       cancelled = true;
-      timers.current.forEach((timer) => window.clearTimeout(timer));
-      const active = recorder.current;
-      // Leaving mid-recording discards the clip instead of sending it.
-      if (active && active.state !== "inactive") {
-        active.ondataavailable = null;
-        active.onstop = null;
-        active.stop();
-      }
-      stream.current?.getTracks().forEach((track) => track.stop());
-      stream.current = null;
+      track?.removeEventListener("ended", failRecording);
+      disposeRecording();
+      releaseCamera();
     };
-  }, [attempt]);
+  }, [attempt, disposeRecording, failRecording, releaseCamera]);
 
   const limitReached = again === null && clipCount >= MAX_RUN_CLIPS;
 
   const start = () => {
     const media = stream.current;
-    if (!media || recording || limitReached) return;
-    const mimeType = pickMimeType();
-    const active = new MediaRecorder(media, { ...(mimeType ? { mimeType } : {}), videoBitsPerSecond: BITS_PER_SECOND });
+    if (!media || recorder.current || limitReached) return;
+    let active: MediaRecorder;
+    let mimeType: string;
+    try {
+      if (!media.getVideoTracks().some((track) => track.readyState === "live")) return failRecording();
+      mimeType = pickMimeType();
+      active = new MediaRecorder(media, { ...(mimeType ? { mimeType } : {}), videoBitsPerSecond: BITS_PER_SECOND });
+    } catch {
+      return failRecording();
+    }
     const chunks: Blob[] = [];
-    let startedAt = performance.now();
+    let stoppedAt: number | null = null;
+    const stop = () => {
+      if (recorder.current !== active || active.state === "inactive") return;
+      stoppedAt = performance.now();
+      try { active.stop(); } catch { failRecording(); }
+    };
     active.ondataavailable = (event) => {
-      if (event.data.size > 0) chunks.push(event.data);
+      if (recorder.current === active && event.data.size > 0) chunks.push(event.data);
     };
-    active.onstart = () => {
-      startedAt = performance.now();
-      const tick = window.setInterval(() => {
-        setSecondsLeft(Math.max(0, Math.ceil((STOP_AFTER_MS - (performance.now() - startedAt)) / 1000)));
-      }, 200);
-      const stop = window.setTimeout(() => {
-        if (active.state !== "inactive") active.stop();
-      }, STOP_AFTER_MS);
-      timers.current = [tick, stop];
-    };
+    active.onerror = () => { if (recorder.current === active) failRecording(); };
     active.onstop = () => {
-      timers.current.forEach((timer) => window.clearTimeout(timer));
-      timers.current = [];
-      const seconds = Math.min((performance.now() - startedAt) / 1000, MAX_CLIP_SECONDS);
-      const type = active.mimeType || mimeType || "video/webm";
-      const durationSeconds = Math.round(seconds * 100) / 100;
+      if (recorder.current !== active) return;
+      disposeRecording();
       setRecording(false);
-      const number = report.current({ blob: new Blob(chunks, { type }), mimeType: type, durationSeconds });
+      const now = performance.now();
+      const elapsed = (stoppedAt ?? now) - startedAt;
+      if (elapsed > MAX_CLIP_MS || now - startedAt > MAX_CLIP_MS + STOP_EVENT_GRACE_MS) {
+        setSaved("That clip ran past 10 seconds — record it again");
+        return;
+      }
+      const type = active.mimeType || mimeType || "video/webm";
+      const durationSeconds = elapsed / 1000;
+      const blob = new Blob(chunks, { type });
+      if (blob.size === 0) return failRecording();
+      const number = report.current({ blob, mimeType: type, durationSeconds });
       setSaved(number === null
         ? "This clip was not kept: the run already has 3 clips."
         : `Clip ${number} saved (${durationSeconds.toFixed(1)} s). It is being read with live IRIS 5.`);
     };
     recorder.current = active;
+    stopCurrent.current = stop;
+    const startedAt = performance.now();
+    try { active.start(); } catch { return failRecording(); }
+    timers.current = {
+      tick: window.setInterval(() => {
+        setSecondsLeft(Math.max(0, Math.ceil((MAX_CLIP_MS - (performance.now() - startedAt)) / 1000)));
+      }, 200),
+      stop: window.setTimeout(stop, STOP_AFTER_MS),
+    };
     setSecondsLeft(MAX_CLIP_SECONDS);
     setSaved(null);
     setRecording(true);
-    active.start();
-  };
-
-  const stop = () => {
-    if (recorder.current && recorder.current.state !== "inactive") recorder.current.stop();
+    onStarted();
   };
 
   if (camera.status === "blocked") {
@@ -213,7 +269,7 @@ function CameraPanel({ clipCount, again, onRecorded, onTrySample, onItems }: Cam
       <p data-testid="recorder-status" role="status" className={styles.status}>{status}</p>
       <div className={styles.row}>
         {recording
-          ? <button type="button" className={styles.danger} onClick={stop}><Icon name="stop" /> Stop</button>
+          ? <button type="button" className={styles.danger} onClick={() => stopCurrent.current?.()}><Icon name="stop" /> Stop</button>
           : (
             <button type="button" className={styles.primary} disabled={camera.status !== "live" || limitReached} onClick={start}>
               <Icon name="record" /> {label}

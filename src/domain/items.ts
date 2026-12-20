@@ -1,4 +1,4 @@
-import type { DraftComparison, DraftReading, Model } from "./drafts";
+import { isUsableDraft, type DraftComparison, type DraftReading, type Model } from "./drafts";
 
 export type Clip = { id: string; durationSeconds: number };
 
@@ -38,7 +38,7 @@ export function reduceItem(item: VisitItem | undefined, event: ItemEvent): Visit
       // A partial snapshot must never erase a reading the user already saw.
       const replacesReading = (["glance", "gaze"] as const).some((model) => {
         const previous = item.comparison?.readings[model]?.text;
-        return previous?.trim() && event.comparison.readings[model]?.text !== previous;
+        return isUsableDraft(previous) && event.comparison.readings[model]?.text !== previous;
       });
       if (item.draft || replacesReading) return item;
       return {
@@ -50,12 +50,12 @@ export function reduceItem(item: VisitItem | undefined, event: ItemEvent): Visit
     case "readback-arrives":
       return { ...item, readBack: event.asset };
     case "check":
-      return item.draft?.text.trim() ? { ...item, check: { version: event.version, at: event.at } } : item;
+      return item.draft && isUsableDraft(item.draft.text) ? { ...item, check: { version: event.version, at: event.at } } : item;
     case "edit-value":
-      return hasReading(item) ? newVersion(item.id, item.clip, nextVersion, event.draft) : item;
+      return hasReading(item) && isUsableDraft(event.draft.text) ? newVersion(item.id, item.clip, nextVersion, event.draft) : item;
     case "choose-draft": {
       const reading = item.comparison?.readings[event.model];
-      return item.comparison?.held && reading?.text.trim()
+      return item.comparison?.held && reading && isUsableDraft(reading.text)
         ? newVersion(item.id, item.clip, nextVersion, reading)
         : item;
     }
@@ -67,14 +67,16 @@ function newVersion(id: string, clip: Clip, currentVersion: number, draft: Draft
 }
 
 function hasReading(item: VisitItem): boolean {
-  return Boolean(item.draft?.text.trim() || Object.values(item.comparison?.readings ?? {}).some(({ text }) => text.trim()));
+  return isUsableDraft(item.draft?.text) ||
+    Object.values(item.comparison?.readings ?? {}).some(({ text }) => isUsableDraft(text));
 }
 
 type CardItem = { id: string; version: number; text: string; checkedAt: string };
 
 export type CardResult =
   | { ok: true; card: { items: CardItem[]; lines: string[] } }
-  | { ok: false; reason: "no-items" | "empty-draft" | "no-checked-items" };
+  | { ok: false; reason: "no-items" | "empty-draft" | "no-checked-items" }
+  | { ok: false; reason: "no-date"; checkedCount: number };
 
 export function buildCard(items: readonly VisitItem[], appointmentDate: string): CardResult {
   if (items.length === 0) return { ok: false, reason: "no-items" };
@@ -82,11 +84,16 @@ export function buildCard(items: readonly VisitItem[], appointmentDate: string):
 
   const checked: CardItem[] = [];
   for (const { id, currentVersion, draft, check } of items) {
-    if (check?.version === currentVersion && draft?.text.trim()) {
+    if (check?.version === currentVersion && draft && isUsableDraft(draft.text)) {
       checked.push({ id, version: currentVersion, text: draft.text, checkedAt: check.at });
     }
   }
   if (checked.length === 0) return { ok: false, reason: "no-checked-items" };
+  const date = new Date(`${appointmentDate}T00:00:00Z`);
+  if (!/^(?!0000)\d{4}-\d{2}-\d{2}$/.test(appointmentDate) ||
+      !Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== appointmentDate) {
+    return { ok: false, reason: "no-date", checkedCount: checked.length };
+  }
 
   const checkedAt = checked.reduce((latest, entry) =>
     Date.parse(entry.checkedAt) > Date.parse(latest) ? entry.checkedAt : latest, checked[0].checkedAt);

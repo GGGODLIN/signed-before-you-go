@@ -3,11 +3,36 @@ import type { Pool, RouteError } from "../domain/api";
 import { asRecord } from "./as-record";
 import { createProvider, ProviderError } from "./sign-speak";
 
-export async function readJson(request: Request) {
-  const data: unknown = await request.json().catch(() => null);
+export async function readJson(request: Request, maxBytes?: number) {
+  const data: unknown = maxBytes === undefined ? await request.json().catch(() => null) : await readBoundedJson(request, maxBytes);
   const body = asRecord(data);
   if (!body) throw new RequestError(400, "invalid-request", "skip");
   return body;
+}
+
+async function readBoundedJson(request: Request, maxBytes: number): Promise<unknown> {
+  const reader = request.body?.getReader();
+  if (!reader) return null;
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  let text = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return JSON.parse(text + decoder.decode());
+      bytes += value.byteLength;
+      if (bytes > maxBytes) {
+        void reader.cancel().catch(() => undefined);
+        throw new RequestError(413, "request-too-large", "skip");
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } catch (error) {
+    if (error instanceof RequestError) throw error;
+    return null;
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 export function versionNumber(value: unknown): number | null {

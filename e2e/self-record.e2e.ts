@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import type { Locator, Page, Request } from "@playwright/test";
 import {
-  collect, expect, formFields, judgePasscode, test, waitUntil, type ReadBack, type Recognition,
+  collect, expect, expectReadBackVideo, formFields, judgePasscode, requireFakeCamera, test, waitUntil, type ReadBack, type Recognition,
 } from "./fixtures";
 
 const evidence = "test-results/evidence";
@@ -68,6 +68,7 @@ async function recordFor(page: Page, milliseconds: number) {
 
 test.describe("self-recorded clips", () => {
   test.use({ injectPasscode: false, permissions: ["camera"] });
+  test.beforeAll(requireFakeCamera);
 
   test("AC1 AC2 AC5 AC6: consent comes before the camera, no microphone, a recording reaches the card on the judge pool", async ({ page }) => {
     const mediaCalls = await watchCamera(page);
@@ -163,9 +164,8 @@ test.describe("self-recorded clips", () => {
       expect(wantsReadBack, "the metformin camera clip should yield chips or a disagreement").toBe(true);
       await waitUntil(() => readBacks.some(({ requestBody }) => requestBody.requestedVersion === 1), 120_000, "automatic read-back");
       const seen = readBacks.find(({ requestBody }) => requestBody.requestedVersion === 1);
-      expect(seen?.body.ok, JSON.stringify(seen?.body)).toBe(true);
       expect(seen?.body.pool).toBe("judge");
-      await expect(entry.getByTestId("readback").locator("video")).toHaveAttribute("src", seen?.body.url ?? "missing");
+      await expectReadBackVideo(entry.getByTestId("readback").locator("video"), seen?.body);
       await expect(entry.getByTestId("readback").getByTestId("source")).toContainText(seen?.body.generationId ?? "missing");
       await shot(entry, "05-recorded-item");
 
@@ -228,40 +228,52 @@ test.describe("self-recorded clips", () => {
 
   test("AC6: a wrong passcode keeps the public pool and says so", async ({ page }) => {
     const headers: (string | undefined)[] = [];
-    // Only one sample goes to the server, so the public quota pays for a single recognition.
+    let releaseOtherSamples!: () => void;
+    const otherSamples = new Promise<void>((resolve) => { releaseOtherSamples = resolve; });
     await page.route("**/api/recognise", async (route) => {
       const body = route.request().postDataJSON() as { sampleId?: string };
-      if (body.sampleId !== "penicillin-allergy") return route.abort();
+      // The real request stays the latest one; aborting the others earlier would start replay read-backs.
+      if (body.sampleId !== "penicillin-allergy") {
+        await otherSamples;
+        return route.abort().catch(() => undefined);
+      }
       headers.push(route.request().headers()["x-judge-passcode"]);
       await route.fallback();
     });
-    await page.route("**/api/read-back", (route) => route.abort());
+    await page.route("**/api/read-back", async (route) => {
+      await otherSamples;
+      await route.abort().catch(() => undefined);
+    });
     const recognitions = collect<Recognition>(page, "/api/recognise");
 
-    await page.goto("/");
-    await page.getByTestId("judge-passcode").fill("000000000000");
-    await page.getByRole("button", { name: /try the sample/i }).click();
-    await waitUntil(() => recognitions.length >= 1, 240_000, "one live recognition");
-    const result = recognitions[0].body;
-    expect(headers).toEqual(["000000000000"]);
-    expect(result.pool).toBe("public");
-    const notice = page.getByTestId("pool-notice");
-    await expect(notice).toContainText("Passcode not accepted");
-    await expect(notice).toContainText("public quota");
-    await shot(page, "05-wrong-passcode");
+    try {
+      await page.goto("/");
+      await page.getByTestId("judge-passcode").fill("000000000000");
+      await page.getByRole("button", { name: /try the sample/i }).click();
+      await waitUntil(() => recognitions.length >= 1, 240_000, "one live recognition");
+      const result = recognitions[0].body;
+      expect(headers).toEqual(["000000000000"]);
+      expect(result.pool).toBe("public");
+      const notice = page.getByTestId("pool-notice");
+      await expect(notice).toContainText("Passcode not accepted");
+      await expect(notice).toContainText("public quota");
+      await shot(page, "05-wrong-passcode");
 
-    const stored = await page.evaluate(() => new Promise<string>((resolve) => {
-      const request = indexedDB.open("signed-before-you-go");
-      request.onsuccess = () => {
-        const store = request.result.transaction("state", "readonly").objectStore("state").get("app");
-        store.onsuccess = () => resolve(JSON.stringify(store.result ?? null));
-      };
-    }));
-    expect(stored.includes("000000000000")).toBe(false);
-    expect(await page.evaluate(() => JSON.stringify(localStorage) + document.cookie)).not.toContain("000000000000");
-    await page.reload();
-    await page.getByRole("button", { name: /home/i }).click();
-    await expect(page.getByTestId("judge-passcode")).toHaveValue("");
-    writeEvidence("05-wrong-passcode", { sentHeader: "000000000000", pool: result.pool, jobIds: result.models });
+      const stored = await page.evaluate(() => new Promise<string>((resolve) => {
+        const request = indexedDB.open("signed-before-you-go");
+        request.onsuccess = () => {
+          const store = request.result.transaction("state", "readonly").objectStore("state").get("app");
+          store.onsuccess = () => resolve(JSON.stringify(store.result ?? null));
+        };
+      }));
+      expect(stored.includes("000000000000")).toBe(false);
+      expect(await page.evaluate(() => JSON.stringify(localStorage) + document.cookie)).not.toContain("000000000000");
+      await page.reload();
+      await page.getByRole("button", { name: /home/i }).click();
+      await expect(page.getByTestId("judge-passcode")).toHaveValue("");
+      writeEvidence("05-wrong-passcode", { sentHeader: "000000000000", pool: result.pool, jobIds: result.models });
+    } finally {
+      releaseOtherSamples();
+    }
   });
 });

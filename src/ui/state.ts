@@ -1,5 +1,5 @@
-import type { ReadBackResult, RecogniseResult, RouteError, SampleId } from "../domain/api";
-import type { DraftReading, Model } from "../domain/drafts";
+import type { Cleanup, ReadBackResult, RecogniseResult, RouteError, SampleId } from "../domain/api";
+import { isUsableDraft, type DraftReading, type Model } from "../domain/drafts";
 import { MAX_RUN_CLIPS } from "../domain/caps";
 import { reduceItem, type Clip, type VisitItem } from "../domain/items";
 import { sampleById } from "../samples/catalog";
@@ -17,8 +17,8 @@ export type Basis = { chosen: Model | null; edited: boolean };
 export type Problem = { what: "Live recognition" | "Avatar read-back"; reason: string; detail: string; action: RouteError["action"] };
 
 export type ReadBackState =
-  | { version: number; status: "signing" }
-  | { version: number; status: "ready"; model: string; generationId: string; expiresAt: number }
+  | { version: number; status: "signing"; readings: readonly Model[] }
+  | { version: number; status: "ready"; model: string; generationId: string; expiresAt: number; readings?: readonly Model[] }
   | { version: number; status: "failed"; problem: Problem };
 
 // A clip the user recorded with their own camera; the video itself stays in memory only.
@@ -33,6 +33,7 @@ export type Entry = {
   recognising: number | null;
   problem: { version: number; value: Problem } | null;
   readBack: ReadBackState | null;
+  cleanup?: Cleanup;
 };
 
 export type View = "home" | "record" | "items" | "card";
@@ -41,6 +42,7 @@ export type AppState = {
   schema: 1;
   view: View;
   appointmentDate: string;
+  clipCount: number;
   entries: Entry[];
 };
 
@@ -49,6 +51,8 @@ export type Outcome<Result> = { kind: "result"; result: Result } | { kind: "unre
 export type ChipSource = "draft" | Model;
 
 export type Action =
+  | { type: "start-recording-run" }
+  | { type: "start-clip" }
   | { type: "start-sample"; ids: readonly { itemId: string; sampleId: SampleId }[] }
   | { type: "add-recording"; itemId: string; clip: Clip; mimeType: string }
   | { type: "re-record"; itemId: string; clip: Clip; mimeType: string }
@@ -58,15 +62,15 @@ export type Action =
   | { type: "choose"; itemId: string; model: Model }
   | { type: "edit-chip"; itemId: string; source: ChipSource; index: number; value: string }
   | { type: "check"; itemId: string; at: string }
-  | { type: "readback-started"; itemId: string; version: number }
+  | { type: "readback-started"; itemId: string; version: number; readings: readonly Model[] }
   | { type: "readback-settled"; itemId: string; version: number; outcome: Outcome<ReadBackResult> }
   | { type: "readback-expired"; itemId: string; version: number }
   | { type: "set-date"; date: string }
   | { type: "show"; view: View }
-  | { type: "reset" };
+  | { type: "reset"; date: string };
 
 export function initialState(appointmentDate: string): AppState {
-  return { schema: 1, view: "home", appointmentDate, entries: [] };
+  return { schema: 1, view: "home", appointmentDate, clipCount: 0, entries: [] };
 }
 
 const fresh: Basis = { chosen: null, edited: false };
@@ -84,6 +88,8 @@ const reasons: Partial<Record<RouteError["code"], string>> = {
   "unsupported-media": "the clip format is not supported",
   "no-signing-recognised": "no signing was recognised",
   "clip-too-large": "the clip is too large",
+  "read-back-too-long": "the English text is too long to sign back",
+  "request-too-large": "the read-back request is too large",
 };
 
 export function describeError(error: RouteError): { reason: string; detail: string } {
@@ -106,7 +112,9 @@ function problemFor(what: Problem["what"], outcome: Outcome<RecogniseResult | Re
   if (outcome.kind === "unreachable") return { what, ...unreachable(outcome.status), action: "record-again" };
   const error = outcome.result.ok ? null : outcome.result.error;
   if (!error) return { what, reason: "unknown", detail: "", action: "skip" };
-  return { what, ...describeError(error), action: error.action };
+  const details = describeError(error);
+  const reason = what === "Avatar read-back" && error.code === "job-failed" ? "the avatar generation failed" : details.reason;
+  return { what, ...details, reason, action: error.action };
 }
 
 function update(state: AppState, itemId: string, change: (entry: Entry) => Entry): AppState {
@@ -131,7 +139,10 @@ export function editReading(reading: DraftReading, index: number, value: string)
 function settleRecognition(entry: Entry, version: number, outcome: Outcome<RecogniseResult>): Entry {
   const { item } = entry;
   if (version !== item.currentVersion) return entry;
-  const done = { recognising: entry.recognising === version ? null : entry.recognising };
+  const done = {
+    recognising: entry.recognising === version ? null : entry.recognising,
+    cleanup: outcome.kind === "result" ? outcome.result.cleanup : entry.cleanup,
+  };
   if (outcome.kind === "result" && outcome.result.ok) {
     const next = reduceItem(item, { type: "draft-arrives", version, comparison: outcome.result.comparison });
     if (next === item) return entry;
@@ -169,6 +180,10 @@ function newVersion(entry: Entry, item: VisitItem, basis: Basis): Entry {
 
 export function reduceApp(state: AppState, action: Action): AppState {
   switch (action.type) {
+    case "start-recording-run":
+      return { ...state, view: "record", entries: [], clipCount: 0 };
+    case "start-clip":
+      return state.clipCount < MAX_RUN_CLIPS ? { ...state, clipCount: state.clipCount + 1 } : state;
     case "start-sample": {
       const entries = action.ids.map(({ itemId, sampleId }) => ({
         item: reduceItem(undefined, {
@@ -182,13 +197,11 @@ export function reduceApp(state: AppState, action: Action): AppState {
         problem: null,
         readBack: null,
       }));
-      return { ...state, view: "items", entries };
+      return { ...state, view: "items", entries, clipCount: 0 };
     }
     case "add-recording": {
-      // Recording starts a new run unless the current one is already made of recordings.
-      const kept = state.entries.every(({ recording }) => recording) ? state.entries : [];
-      if (kept.length >= MAX_RUN_CLIPS) return state;
-      const number = Math.max(0, ...kept.map(({ recording }) => recording?.number ?? 0)) + 1;
+      const number = state.clipCount;
+      if (number === 0 || state.entries.some(({ recording }) => recording?.number === number)) return state;
       const entry: Entry = {
         item: reduceItem(undefined, { type: "record", id: action.itemId, clip: action.clip }),
         sampleId: null,
@@ -199,7 +212,7 @@ export function reduceApp(state: AppState, action: Action): AppState {
         problem: null,
         readBack: null,
       };
-      return { ...state, entries: [...kept, entry] };
+      return { ...state, entries: [...state.entries, entry] };
     }
     case "re-record":
       return update(state, action.itemId, (entry) => {
@@ -207,7 +220,7 @@ export function reduceApp(state: AppState, action: Action): AppState {
         const item = reduceItem(entry.item, { type: "re-sign", clip: action.clip });
         return {
           ...entry, item, recording: { ...entry.recording, mimeType: action.mimeType },
-          origin: null, basis: fresh, recognising: item.currentVersion, problem: null, readBack: null,
+          origin: null, basis: fresh, recognising: item.currentVersion, problem: null, readBack: null, cleanup: undefined,
         };
       });
     case "recognition-settled":
@@ -242,7 +255,7 @@ export function reduceApp(state: AppState, action: Action): AppState {
       });
     case "readback-started":
       return update(state, action.itemId, (entry) => action.version === entry.item.currentVersion
-        ? { ...entry, readBack: { version: action.version, status: "signing" } }
+        ? { ...entry, readBack: { version: action.version, status: "signing", readings: action.readings } }
         : entry);
     case "readback-settled":
       return update(state, action.itemId, (entry) => {
@@ -251,7 +264,8 @@ export function reduceApp(state: AppState, action: Action): AppState {
         if (outcome.kind === "result" && outcome.result.ok) {
           const { url, model, generationId, expiresAt } = outcome.result;
           const item = reduceItem(entry.item, { type: "readback-arrives", version, asset: url });
-          return item === entry.item ? entry : { ...entry, item, readBack: { version, status: "ready", model, generationId, expiresAt } };
+          const readings = entry.readBack?.status === "signing" ? entry.readBack.readings : undefined;
+          return item === entry.item ? entry : { ...entry, item, readBack: { version, status: "ready", model, generationId, expiresAt, readings } };
         }
         return { ...entry, readBack: { version, status: "failed", problem: problemFor("Avatar read-back", outcome) } };
       });
@@ -264,7 +278,7 @@ export function reduceApp(state: AppState, action: Action): AppState {
     case "show":
       return { ...state, view: action.view };
     case "reset":
-      return initialState(state.appointmentDate);
+      return initialState(action.date);
   }
 }
 
@@ -273,18 +287,28 @@ export function wantsAutoReadBack(entry: Entry): boolean {
   const { item } = entry;
   if (item.readBack || entry.readBack?.version === item.currentVersion) return false;
   if (item.draft) return item.draft.chips.length > 0;
-  return Boolean(item.comparison?.held && readBackText(entry));
+  return Boolean(item.comparison?.held && readBackPlan(entry));
 }
 
-export function readBackText(entry: Entry): string | null {
-  const { item } = entry;
-  if (item.draft?.text.trim()) return item.draft.text;
-  const readings = (["glance", "gaze"] as const)
-    .map((model) => item.comparison?.readings[model]?.text.trim())
-    .filter((text): text is string => Boolean(text));
-  if (readings.length === 0) return null;
-  if (readings.length === 1) return readings[0];
-  return `First reading: ${readings[0]} Second reading: ${readings[1]}`;
+const readingOrder = ["glance", "gaze"] as const;
+
+export function availableReadings(entry: Entry) {
+  return readingOrder.flatMap((model) => {
+    const reading = entry.item.comparison?.readings[model];
+    return reading && isUsableDraft(reading.text) ? [{ model, reading }] : [];
+  });
+}
+
+export function readBackPlan(entry: Entry): { text: string; readings: readonly Model[] } | null {
+  if (isUsableDraft(entry.item.draft?.text)) {
+    return { text: entry.item.draft.text, readings: [entry.basis.chosen ?? "glance"] };
+  }
+  const [first, second] = availableReadings(entry);
+  if (!first) return null;
+  const text = second
+    ? `First reading: ${first.reading.text.trim()} Second reading: ${second.reading.text.trim()}`
+    : first.reading.text.trim();
+  return { text, readings: second ? [first.model, second.model] : [first.model] };
 }
 
 // A reload drops requests that were in flight; the entry then offers to send again.
@@ -300,5 +324,6 @@ export function restore(saved: unknown, appointmentDate: string): AppState {
   }));
   // The camera is never on after a reload, so a saved recorder view opens the items instead.
   const view = entries.length === 0 ? "home" : state.view === "record" ? "items" : state.view ?? "items";
-  return { schema: 1, view, appointmentDate: state.appointmentDate ?? appointmentDate, entries };
+  const clipCount = state.clipCount ?? Math.max(0, ...entries.map(({ recording }) => recording?.number ?? 0));
+  return { schema: 1, view, appointmentDate: state.appointmentDate ?? appointmentDate, clipCount, entries };
 }

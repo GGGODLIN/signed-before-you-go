@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { sampleIds, type Cleanup, type LiveDraft, type RecogniseResult, type SampleId } from "../../../domain/api";
 import { checkClipCount, checkClipDuration } from "../../../domain/caps";
-import { compareDrafts, type Model, type ModelDraft } from "../../../domain/drafts";
+import { compareDrafts, isUsableDraft, type Model, type ModelDraft } from "../../../domain/drafts";
 import {
   CLEANUP_DEADLINE_MS, poolFor, providerFor, readJson, RequestError, routeFailure,
   upstreamDetails, versionNumber, withDeadline, WORK_DEADLINE_MS,
@@ -12,6 +12,8 @@ import { recognitionModels, type Provider } from "../../../server/sign-speak";
 export const maxDuration = 300;
 
 const roles = ["glance", "gaze"] as const;
+// Leave room for multipart fields and framing under the 4.5 MB deployment limit.
+const MAX_CLIP_BYTES = 4_000_000;
 
 type RecognitionInput = { version: number } & ({ clip: File } | { sampleId: SampleId });
 
@@ -42,6 +44,11 @@ async function readInput(request: Request): Promise<RecognitionInput> {
   if (!form || clips?.length !== 1 || !(clip instanceof File) || clip.size === 0) {
     throw new RequestError(400, "invalid-request", "record-again");
   }
+  const mime = clip.type.split(";", 1)[0].trim().toLowerCase();
+  if (mime !== "video/webm" && mime !== "video/mp4") {
+    throw new RequestError(422, "unsupported-media", "record-again");
+  }
+  if (clip.size > MAX_CLIP_BYTES) throw new RequestError(413, "clip-too-large", "record-again");
   const duration = checkClipDuration(formNumber(form.get("durationSeconds")));
   if (!duration.ok) throw new RequestError(400, duration.reason, "record-again");
   checkCount(formNumber(form.get("clipCount")));
@@ -105,7 +112,7 @@ export async function POST(request: Request) {
           models[role] = { model: job.model, jobId: job.id };
           const { upstreamStatus, ...draft } = await job.wait(signal);
           domainDrafts[role] = { status: "ready", text: draft.text };
-          if (!draft.text.trim()) {
+          if (!isUsableDraft(draft.text)) {
             throw new RequestError(422, "no-signing-recognised", "record-again", upstreamStatus);
           }
           drafts[role] = draft;
@@ -119,7 +126,8 @@ export async function POST(request: Request) {
       }));
     });
 
-    failure = failures.find((result) => result?.error.code === "timeout")
+    failure = failures.find((result) => result?.error.code === "quota-exceeded" || result?.error.code === "insufficient-credits")
+      ?? failures.find((result) => result?.error.code === "timeout")
       ?? failures.find((result) => result && result.error.code !== "no-signing-recognised")
       ?? failures.find((result) => result)
       ?? null;

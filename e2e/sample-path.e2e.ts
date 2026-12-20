@@ -1,12 +1,13 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import type { APIResponse, Locator, Page } from "@playwright/test";
 import {
-  collect, expect, fetchWithSecrets, test, waitUntil, type ReadBack, type Recognition,
+  collect, expect, expectReadBackVideo, fetchWithSecrets, test, waitUntil, type ReadBack, type Recognition,
 } from "./fixtures";
 
 const evidence = "test-results/evidence";
 const LIVE = "pre-recorded input · live IRIS 5";
 const REPLAY = "replayed sample";
+const appointmentDate = "2027-01-04";
 const samples = ["appointment-three-oclock", "metformin-dose", "penicillin-allergy"] as const;
 type Model = "glance" | "gaze";
 
@@ -102,6 +103,7 @@ test("AC1 AC2 AC4 AC5 AC7 AC8: a judge reaches a checked card from the live samp
   await expect(privacy).toContainText("only in this browser");
   await expect(privacy).toContainText("Clearing browser data deletes them");
   await page.getByRole("button", { name: /try the sample/i }).click();
+  await page.getByLabel("Appointment date").fill(appointmentDate);
 
   await waitUntil(() => recognitions.length >= 3, 240_000, "three live sample recognitions");
   const results = recognitions.map(({ body }) => body);
@@ -152,9 +154,8 @@ test("AC1 AC2 AC4 AC5 AC7 AC8: a judge reaches a checked card from the live samp
     for (const result of expectedReadBacks) {
       const seen = readBacks.find(({ requestBody }) => requestBody.requestedVersion === 1
         && readBackMatches(String(requestBody.text), result));
-      expect(seen?.body.ok, `read-back for ${result.sampleId}: ${JSON.stringify(seen?.body)}`).toBe(true);
       const panel = item(page, result.sampleId ?? "").getByTestId("readback");
-      await expect(panel.locator("video")).toHaveAttribute("src", seen?.body.url ?? "missing");
+      await expectReadBackVideo(panel.locator("video"), seen?.body);
       const source = panel.getByTestId("source");
       await expect(source).toContainText(LIVE);
       await expect(source).toContainText(seen?.body.model ?? "missing");
@@ -249,7 +250,10 @@ test("AC1 AC2 AC4 AC5 AC7 AC8: a judge reaches a checked card from the live samp
     await page.setViewportSize({ width: 360, height: 800 });
     const card = page.getByTestId("visit-card");
     await expect(card.getByRole("heading", { level: 1 })).toHaveText("I need an ASL interpreter");
-    await expect(card.getByTestId("card-date").locator("time")).toHaveAttribute("datetime", /^\d{4}-\d{2}-\d{2}$/);
+    const date = card.getByTestId("card-date").locator("time");
+    await expect(date).toHaveAttribute("datetime", appointmentDate);
+    await expect(date).toHaveText("Monday, January 4, 2027");
+    await expect(date).toBeVisible();
     await expect(card.getByTestId("card-checked").locator("time")).toHaveAttribute("datetime", /^\d{4}-\d{2}-\d{2}T/);
     await expect(card.getByTestId("card-disclaimer")).toContainText("AI-drafted, checked by me");
     await expect(card.getByTestId("card-disclaimer")).toContainText("not a substitute for an interpreter");
@@ -416,24 +420,31 @@ test("AC6: re-sending while recognition is in flight ignores the older result th
   await waitUntil(() => recognitions.some(({ body }) => body.version === 2), 240_000, "the newer recognition");
   const newer = recognitions.find(({ body }) => body.version === 2)?.body;
   expect(newer?.ok, JSON.stringify(newer)).toBe(true);
-  const draft = entry.getByTestId("draft");
-  await expectLiveSource(draft.getByTestId("source"), [newer?.models.glance ?? { model: "", jobId: null }]);
+  if (!newer?.comparison) throw new Error("no comparison for the new recognition");
+  const sources = newer.comparison.held
+    ? (["glance", "gaze"] as const).map((model) => ({
+      source: entry.getByTestId(`reading-${model}`).getByTestId("source"), receipts: [newer.models[model]],
+    }))
+    : [{ source: entry.getByTestId("draft").getByTestId("source"), receipts: [newer.models.glance, newer.models.gaze] }];
+  for (const { source, receipts } of sources) await expectLiveSource(source, receipts);
 
   held.release();
   await waitUntil(() => recognitions.some(({ body }) => body.version === 1), 240_000, "the older recognition");
   const older = recognitions.find(({ body }) => body.version === 1)?.body;
   expect(older?.ok, JSON.stringify(older)).toBe(true);
-  expect(older?.models.glance.jobId).not.toBe(newer?.models.glance.jobId);
+  if (!older) throw new Error("no result for the old recognition");
   // No DOM change marks an ignored result, so give the page time to process it.
   await page.waitForTimeout(2_000);
   await expect(entry.getByTestId("version")).toHaveText("Version 2");
-  await expect(draft.getByTestId("source")).toContainText(newer?.models.glance.jobId ?? "missing");
-  await expect(draft.getByTestId("source")).not.toContainText(older?.models.glance.jobId ?? "missing");
+  for (const { source, receipts } of sources) {
+    await expectLiveSource(source, receipts);
+    for (const { jobId } of Object.values(older.models)) await expect(source).not.toContainText(jobId ?? "missing job id");
+  }
   await shot(entry, "04-resend-newer-kept");
 
   await page.reload();
   await expect(entry.getByTestId("version")).toHaveText("Version 2");
-  await expect(entry.getByTestId("draft").getByTestId("source")).toContainText(newer?.models.glance.jobId ?? "missing");
+  for (const { source, receipts } of sources) await expectLiveSource(source, receipts);
   writeEvidence("04-resend", { older: older?.models, newer: newer?.models });
 });
 
@@ -461,7 +472,10 @@ test("AC6: leaving the sample while recognition is in flight keeps the cleared s
   await expect(page.locator("[data-testid^='item-']")).toHaveCount(0);
   await expect(page.getByRole("button", { name: /try the sample/i })).toBeVisible();
   await page.reload();
+  await expect(page.getByRole("button", { name: /try the sample/i })).toBeEnabled();
   await expect(page.locator("[data-testid^='item-']")).toHaveCount(0);
+  await expect(page.getByTestId("visit-card")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /continue with my items/i })).toHaveCount(0);
   await shot(page, "04-leave-cleared");
   writeEvidence("04-leave", { late: late?.models });
 });

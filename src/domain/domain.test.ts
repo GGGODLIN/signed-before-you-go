@@ -97,6 +97,30 @@ test("values are surfaced as ordered chips with normalized values and editable s
   ]);
 });
 
+test("fractions and ranges keep their distinct meanings in draft comparisons", () => {
+  const glance = draft("Take 1/2 mg daily.");
+  expect(compareDrafts({ glance, gaze: draft("Take 1/2 mg daily") }).held).toBe(false);
+  expect(compareDrafts({ glance, gaze: draft("Take 1–2 mg daily.") }).reason).toBe("draft-disagreement");
+  expect(compareDrafts({ glance, gaze: draft("Take 1-2 mg daily.") }).reason).toBe("draft-disagreement");
+  expect(compareDrafts({ glance: draft("Take 1–2 mg daily."), gaze: draft("Take 1 - 2 mg daily.") }).held).toBe(false);
+});
+
+test.each([
+  ["point five", "0.5"],
+  ["five-hundred", "500"],
+  ["one and a half", "1.5"],
+])("keeps the entire spoken dose %s in its chip", (written, value) => {
+  expect(chipValues(`Take ${written} mg.`)).toEqual([{ kind: "number", value, written }]);
+});
+
+test.each([
+  ["3 o'clock p.m.", "15:00"],
+  ["12 o’clock a.m.", "0:00"],
+  ["12 o'clock PM", "12:00"],
+])("applies the meridiem after %s", (written, value) => {
+  expect(chipValues(`At ${written}`)).toEqual([{ kind: "time", value, written }]);
+});
+
 test("a date without a year and a following dose remain separate values", () => {
   expect(chipValues("On March fifth, three aspirin are listed.")).toEqual([
     { kind: "date", value: "03-05", written: "March fifth" },
@@ -135,6 +159,28 @@ test("empty drafts, an empty run, and unchecked drafts produce specific no-card 
   ]);
 });
 
+test("punctuation-only drafts cannot be chosen, edited, checked or put on the card", () => {
+  const held = recognize(record("punctuation"), "...");
+  const empty = analyzeDraft("...");
+  const legacy = { ...held, draft: empty };
+  const usable = recognize(record("words"), "5");
+  expect(cardItems([check(usable)])).toEqual([
+    { id: "words", version: 1, text: "5", checkedAt: checkTime },
+  ]);
+  expect(reduceItem(held, { type: "choose-draft", version: 1, model: "glance" })).toBe(held);
+  expect(reduceItem(usable, { type: "edit-value", version: 1, draft: empty })).toBe(usable);
+  expect(check(legacy)).toBe(legacy);
+  expect(buildCard([{ ...legacy, check: { version: 1, at: checkTime } }], appointment)).toEqual({
+    ok: false, reason: "empty-draft",
+  });
+});
+
+test.each(["", "soon", "2026-02-29", "2026-04-31"])("a checked item needs a valid appointment date instead of %j", (date) => {
+  const item = check(recognize(record("visit"), "I need help."));
+  expect(buildCard([item], date)).toEqual({ ok: false, reason: "no-date", checkedCount: 1 });
+  expect(buildCard([item], "2028-02-29").ok).toBe(true);
+});
+
 test("card opens with the interpreter request, date, last check time and draft notice", () => {
   const latest = "2026-12-29T14:16:00Z";
   const first = check(recognize(record("first"), "At three o'clock."));
@@ -148,6 +194,17 @@ test("card opens with the interpreter request, date, last check time and draft n
     "Bring the forms.",
     "At three o'clock.",
   ]);
+});
+
+test("card reports the latest check with the latest item first, last, or in the middle", () => {
+  const latest = "2026-12-29T14:17:00Z";
+  const first = check(recognize(record("first"), "At three o'clock."));
+  const second = reduceItem(recognize(record("second"), "Bring the forms."), { type: "check", version: 1, at: latest });
+  const third = reduceItem(recognize(record("third"), "I need help."), { type: "check", version: 1, at: "2026-12-29T14:16:00Z" });
+  for (const items of [[second, first], [first, second], [first, second, third]]) {
+    const result = buildCard(items, appointment);
+    expect(result.ok ? result.card.lines[2] : result).toBe(`Checked at: ${latest}`);
+  }
 });
 
 test("duration cap accepts 9.9 and 10 seconds and rejects 10.1 seconds", () => {

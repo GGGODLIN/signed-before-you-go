@@ -8,7 +8,7 @@ const tens = ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty"
 const units = smallNumbers.slice(1, 10).join("|");
 const separator = "[\\s\\p{Pd}]+";
 const underHundred = `(?:${tens.join("|")})(?:${separator}(?:${units}))?|${smallNumbers.join("|")}`;
-const underThousand = `(?:${units})\\s+hundred(?:\\s+(?:and\\s+)?(?:${underHundred}))?|${underHundred}`;
+const underThousand = `(?:${units})${separator}hundred(?:\\s+(?:and\\s+)?(?:${underHundred}))?|${underHundred}`;
 const scales = { billion: 1_000_000_000, million: 1_000_000, thousand: 1000 };
 const wholeWords = Object.keys(scales).reduceRight((smaller, scale) =>
   `(?:${underThousand})\\s+${scale}(?:\\s+(?:and\\s+)?(?:${smaller}))?|${smaller}`, underThousand);
@@ -59,9 +59,13 @@ function normalizeNumber(text: string): string {
     return decimal(whole.replace(/,/g, ""), fraction, sign === "-" || sign === "−");
   }
   const negative = /^minus\s/i.test(text);
-  const [whole, fraction] = text.replace(/^(?:minus|plus)\s+/i, "").toLowerCase().split(/\s+point\s+/);
+  const magnitude = text.replace(/^(?:minus|plus)\s+/i, "").toLowerCase();
+  if (magnitude.endsWith(" and a half")) {
+    return decimal(String(wordInteger(magnitude.slice(0, -" and a half".length))), "5", negative);
+  }
+  const [whole, fraction] = magnitude.split(/(?:^|\s+)point\s+/);
   const digits = fraction?.split(/\s+/).map((word) => smallNumbers.indexOf(word)).join("");
-  return decimal(String(wordInteger(whole)), digits, negative);
+  return decimal(whole ? String(wordInteger(whole)) : "0", digits, negative);
 }
 
 function decimal(whole: string, fraction: string | undefined, negative: boolean): string {
@@ -106,6 +110,10 @@ function clockValue(hour: number, minute: number, meridiem?: string): string | u
   return `${hours}:${pad2(minute)}`;
 }
 
+const signedNumeric = "[+\\-−]?(?:(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?|\\.\\d+)";
+const beforeUnit = "|(?=(?:mcg|mg|ml|g|l)\\b)";
+const spokenDecimal = `point(?:\\s+(?:zero|${units}))+`;
+
 type Matcher = {
   kind: KeyValueKind;
   pattern: RegExp;
@@ -145,8 +153,8 @@ const matchers: readonly Matcher[] = [
   },
   {
     kind: "time",
-    pattern: bounded(`(${hour})(?:\\s+${oclock}|\\s*(${meridiem}))`),
-    value: ([, h, period]) => clockValue(integer(h), 0, period),
+    pattern: bounded(`(${hour})(?:\\s+${oclock}(?:\\s+(${meridiem}))?|\\s*(${meridiem}))`),
+    value: ([, h, afterOclock, period]) => clockValue(integer(h), 0, afterOclock ?? period),
   },
   {
     kind: "time",
@@ -160,12 +168,18 @@ const matchers: readonly Matcher[] = [
   },
   {
     kind: "number",
-    pattern: bounded("[+\\-−]?(?:(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?|\\.\\d+)", "|(?=(?:mcg|mg|ml|g|l)\\b)"),
+    pattern: bounded(`(${signedNumeric})\\s*([/⁄\\p{Pd}−])\\s*(${signedNumeric})`, beforeUnit),
+    value: ([, first, join, second]) =>
+      `${normalizeNumber(first)}${join === "/" || join === "⁄" ? "/" : "–"}${normalizeNumber(second)}`,
+  },
+  {
+    kind: "number",
+    pattern: bounded(signedNumeric, beforeUnit),
     value: ([text]) => normalizeNumber(text),
   },
   {
     kind: "number",
-    pattern: bounded(`(?:(?:minus|plus)\\s+)?(?:${wholeWords})(?:\\s+point(?:\\s+(?:zero|${units}))+)?`),
+    pattern: bounded(`(?:(?:minus|plus)\\s+)?(?:(?:${wholeWords})(?:\\s+(?:${spokenDecimal}|and a half))?|${spokenDecimal})`),
     value: ([text]) => normalizeNumber(text),
   },
 ];

@@ -1,9 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import type { Pool, ReadBackResult, RecogniseResult, SampleId } from "../domain/api";
 import { MAX_RUN_CLIPS } from "../domain/caps";
-import type { DraftReading, HoldReason, KeyValueChip, KeyValueKind, Model } from "../domain/drafts";
+import { isUsableDraft, type DraftReading, type HoldReason, type KeyValueChip, type KeyValueKind, type Model } from "../domain/drafts";
 import { buildCard, type CardResult } from "../domain/items";
 import { sampleById, samples } from "../samples/catalog";
 import { recogniseRecording, recogniseSample, requestReadBack, type RecordedClip } from "./api-client";
@@ -12,7 +12,7 @@ import { Icon, type IconName } from "./icons";
 import { draftLabel, readBackLabel, readingLabel } from "./labels";
 import { Recorder } from "./recorder";
 import {
-  readBackText, reduceApp, restore, wantsAutoReadBack,
+  availableReadings, readBackPlan, reduceApp, restore, wantsAutoReadBack,
   type Action, type AppState, type ChipSource, type Entry, type Outcome, type Problem,
 } from "./state";
 import { loadSaved, save } from "./storage";
@@ -21,6 +21,8 @@ import styles from "./sample-app.module.css";
 type Editing = { itemId: string; source: ChipSource; index: number } | null;
 
 type PoolNotice = { pool: Pool; withPasscode: boolean } | null;
+type StorageNotice = "unsaved" | "unavailable" | "updated" | null;
+type Replacement = "sample" | "recording";
 
 type Handlers = {
   sendAgain: (itemId: string) => void;
@@ -38,7 +40,8 @@ type Handlers = {
 const pad = (value: number) => String(value).padStart(2, "0");
 
 function tomorrow(): string {
-  const date = new Date(Date.now() + 86_400_000);
+  const date = new Date();
+  date.setDate(date.getDate() + 1);
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
@@ -80,6 +83,15 @@ export function SampleApp() {
   const [state, setState] = useState<AppState | null>(null);
   const [editing, setEditing] = useState<Editing>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const homeHeading = useRef<HTMLHeadingElement>(null);
+  const focusAfterReset = useRef(false);
+  const [replacement, setReplacement] = useState<Replacement | null>(null);
+  const replacementTrigger = useRef<HTMLElement | null>(null);
+  const [storageNotice, setStorageNotice] = useState<StorageNotice>(null);
+  const revision = useRef<number | null>(null);
+  const pendingSave = useRef(Promise.resolve());
+  const saveEpoch = useRef(0);
+  const latestRequest = useRef(0);
   // The judge passcode lives only in this component: never stored, gone after a reload.
   const [passcode, setPasscode] = useState("");
   const passcodeRef = useRef("");
@@ -92,14 +104,22 @@ export function SampleApp() {
     let cancelled = false;
     void loadSaved().then((saved) => {
       if (cancelled) return;
-      const restored = restore(saved, tomorrow());
+      revision.current = saved?.revision ?? null;
+      const restored = restore(saved?.state, tomorrow());
       current.current = restored;
       setState(restored);
+      if (!saved) setStorageNotice("unavailable");
     });
     return () => {
       cancelled = true;
     };
   }, []);
+
+  useLayoutEffect(() => {
+    if (state?.view !== "home" || !focusAfterReset.current) return;
+    focusAfterReset.current = false;
+    homeHeading.current?.focus();
+  }, [state?.view]);
 
   // Results reduce against the latest state, never against the render that started them.
   const dispatch = useCallback((action: Action): AppState | null => {
@@ -109,23 +129,52 @@ export function SampleApp() {
     if (next === previous) return previous;
     current.current = next;
     setState(next);
-    void save(next);
+    const epoch = saveEpoch.current;
+    pendingSave.current = pendingSave.current.then(async () => {
+      if (epoch !== saveEpoch.current || revision.current === null) return;
+      const saved = await save(next, revision.current);
+      if (!saved) {
+        setStorageNotice("unsaved");
+        return;
+      }
+      if (saved.status === "saved") {
+        revision.current = saved.revision;
+        setStorageNotice((previous) => previous === "unsaved" ? null : previous);
+        return;
+      }
+      // Queued snapshots belong to the losing revision; replaying them would restore deleted content.
+      saveEpoch.current++;
+      latestRequest.current++;
+      revision.current = saved.snapshot.revision;
+      const restored = restore(saved.snapshot.state, tomorrow());
+      dropAllClips();
+      current.current = restored;
+      setState(restored);
+      setEditing(null);
+      setAgain(null);
+      setReplacement(null);
+      setConfirmReset(false);
+      setNotice(null);
+      setStorageNotice("updated");
+    });
     return next;
   }, []);
 
-  const notePool = useCallback((outcome: Outcome<RecogniseResult | ReadBackResult>, sent: string) => {
-    if (outcome.kind === "result" && outcome.result.pool) setNotice({ pool: outcome.result.pool, withPasscode: Boolean(sent.trim()) });
+  const notePool = useCallback((outcome: Outcome<RecogniseResult | ReadBackResult>, sent: string, request: number) => {
+    if (request !== latestRequest.current) return;
+    setNotice(outcome.kind === "result" ? { pool: outcome.result.pool, withPasscode: Boolean(sent.trim()) } : null);
   }, []);
 
   const signBack = useCallback(async (itemId: string) => {
     const entry = current.current?.entries.find(({ item }) => item.id === itemId);
-    const text = entry ? readBackText(entry) : null;
-    if (!entry || !text) return;
+    const plan = entry ? readBackPlan(entry) : null;
+    if (!entry || !plan) return;
     const version = entry.item.currentVersion;
-    dispatch({ type: "readback-started", itemId, version });
+    dispatch({ type: "readback-started", itemId, version, readings: plan.readings });
     const sent = passcodeRef.current;
-    const outcome = await requestReadBack(text, version, sent);
-    notePool(outcome, sent);
+    const request = ++latestRequest.current;
+    const outcome = await requestReadBack(plan.text, version, sent);
+    notePool(outcome, sent, request);
     dispatch({ type: "readback-settled", itemId, version, outcome });
   }, [dispatch, notePool]);
 
@@ -135,21 +184,26 @@ export function SampleApp() {
     }
   }, [signBack]);
 
-  const recognise = useCallback(async (itemId: string, version: number, clipCount: number) => {
-    const entry = current.current?.entries.find(({ item }) => item.id === itemId);
-    if (!entry) return;
+  const recognise = useCallback(async (itemId: string, version: number) => {
+    const currentRun = current.current;
+    const entry = currentRun?.entries.find(({ item }) => item.id === itemId);
+    if (!currentRun || !entry) return;
+    const sampleId = entry.sampleId;
+    const blob = clipBlob(entry.item.clip.id);
+    const clip = blob && entry.recording
+      ? { blob, mimeType: entry.recording.mimeType, durationSeconds: entry.item.clip.durationSeconds }
+      : null;
+    if (!sampleId && !clip) return;
     const sent = passcodeRef.current;
-    let outcome: Outcome<RecogniseResult>;
-    if (entry.sampleId) {
-      outcome = await recogniseSample(entry.sampleId, version, clipCount, sent);
-    } else {
-      const blob = clipBlob(entry.item.clip.id);
-      if (!blob || !entry.recording) return;
-      const clip = { blob, mimeType: entry.recording.mimeType, durationSeconds: entry.item.clip.durationSeconds };
-      outcome = await recogniseRecording(clip, version, clipCount, sent);
-    }
-    notePool(outcome, sent);
-    autoSignBack(dispatch({ type: "recognition-settled", itemId, version, outcome }));
+    const request = ++latestRequest.current;
+    const outcome = sampleId
+      ? await recogniseSample(sampleId, version, samples.length, sent)
+      : clip ? await recogniseRecording(clip, version, currentRun.clipCount, sent) : null;
+    if (!outcome) return;
+    notePool(outcome, sent, request);
+    const previous = current.current;
+    const next = dispatch({ type: "recognition-settled", itemId, version, outcome });
+    if (next !== previous) autoSignBack(next);
   }, [autoSignBack, dispatch, notePool]);
 
   const startSample = () => {
@@ -157,7 +211,24 @@ export function SampleApp() {
     setEditing(null);
     dropAllClips();
     dispatch({ type: "start-sample", ids });
-    for (const { itemId } of ids) void recognise(itemId, 1, ids.length);
+    for (const { itemId } of ids) void recognise(itemId, 1);
+  };
+
+  const startRecordingRun = () => {
+    latestRequest.current++;
+    setAgain(null);
+    setEditing(null);
+    setNotice(null);
+    dropAllClips();
+    dispatch({ type: "start-recording-run" });
+  };
+
+  const requestReplacement = (kind: Replacement) => {
+    if (current.current?.entries.length) {
+      replacementTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      setReplacement(kind);
+    } else if (kind === "sample") startSample();
+    else startRecordingRun();
   };
 
   const showRecorder = (itemId: string | null) => {
@@ -168,6 +239,7 @@ export function SampleApp() {
 
   // Called when the recorder stops; returns the clip number, or null when the run is already full.
   const onRecorded = (clip: RecordedClip): number | null => {
+    if (current.current?.view !== "record") return null;
     const clipId = crypto.randomUUID();
     const saved = { id: clipId, durationSeconds: clip.durationSeconds };
     keepClip(clipId, clip.blob);
@@ -180,7 +252,7 @@ export function SampleApp() {
         return null;
       }
       dropClip(target.item.clip.id);
-      void recognise(target.item.id, updated.item.currentVersion, next.entries.length);
+      void recognise(target.item.id, updated.item.currentVersion);
       setAgain(null);
       dispatch({ type: "show", view: "items" });
       return target.recording.number;
@@ -192,7 +264,7 @@ export function SampleApp() {
       dropClip(clipId);
       return null;
     }
-    void recognise(itemId, 1, next.entries.length);
+    void recognise(itemId, 1);
     return entry.recording.number;
   };
 
@@ -200,10 +272,10 @@ export function SampleApp() {
     sendAgain: (itemId) => {
       const next = dispatch({ type: "send-again", itemId });
       const entry = next?.entries.find(({ item }) => item.id === itemId);
-      if (next && entry) void recognise(itemId, entry.item.currentVersion, next.entries.length);
+      if (entry) void recognise(itemId, entry.item.currentVersion);
     },
     recordAgain: (itemId) => showRecorder(itemId),
-    trySample: () => startSample(),
+    trySample: () => requestReplacement("sample"),
     skip: (itemId) => {
       const entry = current.current?.entries.find(({ item }) => item.id === itemId);
       if (entry?.recording) dropClip(entry.item.clip.id);
@@ -227,19 +299,37 @@ export function SampleApp() {
     return <main className={styles.shell} aria-busy="true"><p className={styles.lead}>Loading…</p></main>;
   }
 
-  const recordings = state.entries.every(({ recording }) => recording) ? state.entries.length : 0;
-  const poolNotice = <PoolNoticeLine notice={notice} />;
+  const notices = <>
+    <PoolNoticeLine notice={notice} />
+    <StorageNoticeLine notice={storageNotice} />
+    {replacement && (
+      <ConfirmDialog
+        question={replacement === "sample" ? "Replace your items with the sample?" : "Replace your items with a new recording run?"}
+        confirmText="Replace items"
+        onCancel={() => {
+          setReplacement(null);
+          replacementTrigger.current?.focus();
+        }}
+        onConfirm={() => {
+          setReplacement(null);
+          if (replacement === "sample") startSample();
+          else startRecordingRun();
+        }}
+      />
+    )}
+  </>;
   if (state.view === "record") {
     const target = state.entries.find(({ item }) => item.id === again);
     return (
       <Recorder
         consented={consented}
-        clipCount={recordings}
+        clipCount={state.clipCount}
         again={target?.recording?.number ?? null}
-        notice={poolNotice}
+        notice={notices}
         onConsent={() => setConsented(true)}
+        onStarted={() => { if (again === null) dispatch({ type: "start-clip" }); }}
         onRecorded={onRecorded}
-        onTrySample={startSample}
+        onTrySample={() => requestReplacement("sample")}
         onBack={() => {
           setAgain(null);
           dispatch({ type: "show", view: state.entries.length ? "items" : "home" });
@@ -254,7 +344,7 @@ export function SampleApp() {
 
   const card = buildCard(state.entries.map(({ item }) => item), state.appointmentDate);
   if (state.view === "card" && card.ok) {
-    return <VisitCard state={state} card={card} onBack={() => dispatch({ type: "show", view: "items" })} />;
+    return <VisitCard state={state} card={card} notice={notices} onBack={() => dispatch({ type: "show", view: "items" })} />;
   }
   if (state.view !== "home" && state.entries.length > 0) {
     return (
@@ -263,8 +353,8 @@ export function SampleApp() {
         card={card}
         editing={editing}
         handlers={handlers}
-        notice={poolNotice}
-        canRecordMore={recordings > 0 && recordings < MAX_RUN_CLIPS}
+        notice={notices}
+        canRecordMore={state.clipCount > 0 && state.clipCount < MAX_RUN_CLIPS}
         onRecordMore={() => showRecorder(null)}
         confirmReset={confirmReset}
         onConfirmReset={setConfirmReset}
@@ -272,7 +362,10 @@ export function SampleApp() {
           setConfirmReset(false);
           setEditing(null);
           dropAllClips();
-          dispatch({ type: "reset" });
+          latestRequest.current++;
+          setNotice(null);
+          focusAfterReset.current = true;
+          dispatch({ type: "reset", date: tomorrow() });
         }}
         onDate={(date) => dispatch({ type: "set-date", date })}
         onShow={(view) => dispatch({ type: "show", view })}
@@ -281,15 +374,18 @@ export function SampleApp() {
   }
   return (
     <Home
+      headingRef={homeHeading}
       hasItems={state.entries.length > 0}
       passcode={passcode}
-      notice={poolNotice}
+      notice={notices}
       onPasscode={(value) => {
+        latestRequest.current++;
         passcodeRef.current = value;
+        setNotice(null);
         setPasscode(value);
       }}
-      onStart={startSample}
-      onRecord={() => showRecorder(null)}
+      onStart={() => requestReplacement("sample")}
+      onRecord={() => requestReplacement("recording")}
       onContinue={() => dispatch({ type: "show", view: "items" })}
     />
   );
@@ -308,19 +404,50 @@ function PoolNoticeLine({ notice }: { notice: PoolNotice }) {
   );
 }
 
+function StorageNoticeLine({ notice }: { notice: StorageNotice }) {
+  if (!notice) return null;
+  const copy = {
+    unsaved: "Your latest changes were not saved on this device.",
+    unavailable: "This browser is not saving items. They will be lost when you reload or close this tab.",
+    updated: "Updated in another tab",
+  };
+  return <p role="status" className={styles.poolWarn}><Icon name="warning" size={18} /> {copy[notice]}</p>;
+}
+
+function ConfirmDialog({ question, confirmText, onConfirm, onCancel }: {
+  question: string; confirmText: string; onConfirm: () => void; onCancel: () => void;
+}) {
+  const keep = useRef<HTMLButtonElement>(null);
+  const id = useId();
+  useEffect(() => keep.current?.focus(), []);
+  return (
+    <div role="alertdialog" aria-labelledby={id} className={styles.confirm} onKeyDown={(event) => {
+      if (event.key === "Escape") onCancel();
+    }}>
+      <p id={id}>{question}</p>
+      <div className={styles.row}>
+        <button type="button" className={styles.danger} onClick={onConfirm}>{confirmText}</button>
+        <button type="button" className={styles.secondary} ref={keep} onClick={onCancel}>Keep them</button>
+      </div>
+    </div>
+  );
+}
+
 function PrivacyNote() {
   return (
     <aside data-testid="privacy-note" className={styles.privacy}>
       <Icon name="lock" />
       <div>
         <p><strong>Your items and card stay only in this browser.</strong> This service stores nothing. Clearing browser data deletes them.</p>
-        <p>Each clip goes to Sign-Speak only to be read and is deleted there right after. Sign-Speak may keep deleted files for up to 14 days and results for up to 30 days.</p>
+        <p>Each clip goes to Sign-Speak to be read. We ask Sign-Speak to delete the clip afterward. Sign-Speak may keep deleted files for up to 14 days and results for up to 30 days.</p>
+        <p>The English text, including your edits, goes to Sign-Speak to make the signing-avatar video.</p>
       </div>
     </aside>
   );
 }
 
 type HomeProps = {
+  headingRef: Ref<HTMLHeadingElement>;
   hasItems: boolean;
   passcode: string;
   notice: ReactNode;
@@ -330,12 +457,12 @@ type HomeProps = {
   onContinue: () => void;
 };
 
-function Home({ hasItems, passcode, notice, onPasscode, onStart, onRecord, onContinue }: HomeProps) {
+function Home({ headingRef, hasItems, passcode, notice, onPasscode, onStart, onRecord, onContinue }: HomeProps) {
   return (
     <main className={styles.shell}>
       <header className={styles.hero}>
         <p className={styles.kicker}>ASL → English with Sign-Speak IRIS 5</p>
-        <h1>Signed Before You Go</h1>
+        <h1 tabIndex={-1} ref={headingRef}>Signed Before You Go</h1>
         <p className={styles.lead}>Sign what your doctor needs to know the night before. Check every number. Show a card at the appointment.</p>
       </header>
       <ol className={styles.steps}>
@@ -405,21 +532,24 @@ type ItemsViewProps = {
 
 function ItemsView(props: ItemsViewProps) {
   const { state, card, editing, handlers, notice, canRecordMore, onRecordMore, confirmReset, onConfirmReset, onReset, onDate, onShow } = props;
-  const onCard = card.ok ? card.card.items.length : 0;
+  const onCard = card.ok ? card.card.items.length : card.reason === "no-date" ? card.checkedCount : 0;
+  const resetTrigger = useRef<HTMLButtonElement>(null);
   return (
     <main className={styles.shell}>
       <nav className={styles.bar} aria-label="Sample">
         <button type="button" className={styles.ghost} onClick={() => onShow("home")}><Icon name="back" /> Home</button>
-        <button type="button" className={styles.ghost} onClick={() => onConfirmReset(true)}><Icon name="trash" /> Start over</button>
+        <button type="button" className={styles.ghost} ref={resetTrigger} onClick={() => onConfirmReset(true)}><Icon name="trash" /> Start over</button>
       </nav>
       {confirmReset && (
-        <div role="alertdialog" aria-labelledby="reset-question" className={styles.confirm}>
-          <p id="reset-question">Delete all items and the card from this browser?</p>
-          <div className={styles.row}>
-            <button type="button" className={styles.danger} onClick={onReset}><Icon name="trash" /> Yes, delete everything</button>
-            <button type="button" className={styles.secondary} onClick={() => onConfirmReset(false)}>Keep them</button>
-          </div>
-        </div>
+        <ConfirmDialog
+          question="Delete all items and the card from this browser?"
+          confirmText="Yes, delete everything"
+          onConfirm={onReset}
+          onCancel={() => {
+            onConfirmReset(false);
+            resetTrigger.current?.focus();
+          }}
+        />
       )}
       {notice}
       <header className={styles.hero}>
@@ -444,7 +574,8 @@ function ItemsView(props: ItemsViewProps) {
       )}
       <PrivacyNote />
       <footer data-testid="card-dock" className={styles.dock}>
-        <p><strong>{onCard}</strong> of {state.entries.length} on card</p>
+        <p role="status"><strong>{onCard}</strong> of {state.entries.length} on card</p>
+        {!card.ok && card.reason === "no-date" && <p>Enter a valid appointment date to show your card.</p>}
         <button type="button" className={styles.primary} disabled={!card.ok} onClick={() => onShow("card")}>
           <Icon name="card" /> Show my card
         </button>
@@ -458,12 +589,15 @@ function EntryCard({ entry, editing, handlers }: { entry: Entry; editing: Editin
   const recorded = entry.recording;
   const { item } = entry;
   const id = item.id;
-  const onCard = item.check?.version === item.currentVersion && Boolean(item.draft?.text.trim());
+  const draft = item.draft && isUsableDraft(item.draft.text) ? item.draft : null;
+  const onCard = item.check?.version === item.currentVersion && draft !== null;
   const reading = entry.recognising === item.currentVersion;
   const comparison = item.comparison;
-  const held = !item.draft && comparison?.held ? comparison : null;
+  const readings = availableReadings(entry);
+  const held = !draft && comparison?.held && readings.length > 0 ? comparison : null;
   const problem = entry.problem?.version === item.currentVersion ? entry.problem.value : null;
-  const unread = !reading && !comparison && !item.draft;
+  const noReading = !reading && !held && !draft;
+  const unread = noReading && !problem;
   const editAt = (source: ChipSource) => editing?.source === source ? editing.index : null;
   const ownClip = recorded ? clipUrl(item.clip.id) : null;
   const testId = recorded ? `item-recording-${recorded.number}` : `item-${entry.sampleId}`;
@@ -497,6 +631,9 @@ function EntryCard({ entry, editing, handlers }: { entry: Entry; editing: Editin
         </div>
       )}
 
+      {entry.cleanup && entry.cleanup.status !== "deleted" && (
+        <p className={styles.poolWarn}><Icon name="warning" size={18} /> We could not confirm the video was deleted at Sign-Speak</p>
+      )}
       {reading && (
         <p data-testid="status" role="status" className={styles.status}>
           <span className={styles.spinner} aria-hidden="true" /> Reading the signing with live IRIS 5… about 30 seconds
@@ -518,38 +655,36 @@ function EntryCard({ entry, editing, handlers }: { entry: Entry; editing: Editin
 
       {held && (
         <section className={styles.held}>
-          <p data-testid="held-note" className={styles.heldNote}><Icon name="warning" /> {holdNotes[held.reason]}</p>
+          <p data-testid="held-note" className={styles.heldNote}>
+            <Icon name="warning" /> {holdNotes[held.reason]}{readings.length === 1 ? ` Only reading ${readingName(readings[0].model)} is available.` : ""}
+          </p>
           <div className={styles.readings}>
-            {(["glance", "gaze"] as const).map((model, index) => {
-              const value = held.readings[model];
-              if (!value) return null;
-              return (
-                <ReadingBlock
-                  key={model}
-                  testId={`reading-${model}`}
-                  title={`Reading ${index === 0 ? "A" : "B"}`}
-                  reading={value}
-                  label={readingLabel(entry, model)}
-                  editing={editAt(model)}
-                  onEdit={(chip) => handlers.setEditing({ itemId: id, source: model, index: chip })}
-                  onSave={(chip, text) => handlers.editChip(id, model, chip, text)}
-                  onCancel={() => handlers.setEditing(null)}
-                >
-                  <button type="button" className={styles.secondary} onClick={() => handlers.choose(id, model)}>
-                    <Icon name="check" /> Use this reading
-                  </button>
-                </ReadingBlock>
-              );
-            })}
+            {readings.map(({ model, reading: value }) => (
+              <ReadingBlock
+                key={model}
+                testId={`reading-${model}`}
+                title={`Reading ${readingName(model)}`}
+                reading={value}
+                label={readingLabel(entry, model)}
+                editing={editAt(model)}
+                onEdit={(chip) => handlers.setEditing({ itemId: id, source: model, index: chip })}
+                onSave={(chip, text) => handlers.editChip(id, model, chip, text)}
+                onCancel={() => handlers.setEditing(null)}
+              >
+                <button type="button" className={styles.secondary} onClick={() => handlers.choose(id, model)}>
+                  <Icon name="check" /> Use this reading
+                </button>
+              </ReadingBlock>
+            ))}
           </div>
         </section>
       )}
 
-      {item.draft && (
+      {draft && (
         <ReadingBlock
           testId="draft"
           title="English draft"
-          reading={item.draft}
+          reading={draft}
           label={draftLabel(entry)}
           editing={editAt("draft")}
           onEdit={(chip) => handlers.setEditing({ itemId: id, source: "draft", index: chip })}
@@ -558,25 +693,25 @@ function EntryCard({ entry, editing, handlers }: { entry: Entry; editing: Editin
         />
       )}
 
-      {(item.draft || held) && <ReadBackPanel entry={entry} handlers={handlers} />}
+      {(draft || held) && <ReadBackPanel entry={entry} handlers={handlers} />}
 
       <div className={styles.actions}>
-        {(reading || unread || problem?.action === "record-again") && (sample || ownClip) && (
+        {(reading || noReading || problem?.action === "record-again") && (sample || ownClip) && (
           <button type="button" className={styles.secondary} onClick={() => handlers.sendAgain(id)}>
             <Icon name="repeat" /> Send again
           </button>
         )}
-        {recorded && (reading || unread || problem) && (
+        {recorded && (
           <button type="button" className={styles.secondary} onClick={() => handlers.recordAgain(id)}>
             <Icon name="camera" /> Record again
           </button>
         )}
-        {problem?.action === "skip" && (
+        {(problem?.action === "skip" || (recorded && noReading)) && (
           <button type="button" className={styles.secondary} onClick={() => handlers.skip(id)}>
             <Icon name="skip" /> Skip this item
           </button>
         )}
-        {item.draft && !onCard && (
+        {draft && !onCard && (
           <button type="button" className={styles.check} onClick={() => handlers.check(id)}>
             <Icon name="check" /> Looks right — put on card
           </button>
@@ -675,10 +810,18 @@ function ChipEditor({ chip, onSave, onCancel }: { chip: KeyValueChip; onSave: (v
   );
 }
 
+function readingName(model: Model) {
+  return model === "glance" ? "A" : "B";
+}
+
 function ReadBackPanel({ entry, handlers }: { entry: Entry; handlers: Handlers }) {
   const { item } = entry;
   const readBack = entry.readBack?.version === item.currentVersion ? entry.readBack : null;
-  const both = !item.draft;
+  const plan = readBackPlan(entry);
+  if (!plan) return null;
+  const readings = readBack && "readings" in readBack ? readBack.readings ?? plan.readings : plan.readings;
+  const fromDraft = isUsableDraft(item.draft?.text);
+  const both = !fromDraft && readings.length === 2;
   return (
     <section data-testid="readback" className={styles.readback}>
       <h3><Icon name="avatar" /> Avatar signs it back</h3>
@@ -699,7 +842,9 @@ function ReadBackPanel({ entry, handlers }: { entry: Entry; handlers: Handlers }
             aria-label="Avatar signing the English back in ASL"
             onError={() => handlers.expire(item.id, item.currentVersion)}
           />
-          {both && <p className={styles.note}>It signs reading A, then reading B.</p>}
+          {!fromDraft && (both
+            ? <p className={styles.note}>It signs reading A, then reading B.</p>
+            : <p className={styles.note}>It signs reading {readingName(readings[0])}.</p>)}
           <p data-testid="source" className={styles.source}>{readBackLabel(entry, readBack)}</p>
         </>
       )}
@@ -719,16 +864,21 @@ function ReadBackPanel({ entry, handlers }: { entry: Entry; handlers: Handlers }
   );
 }
 
-function VisitCard({ state, card, onBack }: { state: AppState; card: Extract<CardResult, { ok: true }>; onBack: () => void }) {
+function VisitCard({ state, card, notice, onBack }: { state: AppState; card: Extract<CardResult, { ok: true }>; notice: ReactNode; onBack: () => void }) {
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    heading.current?.focus({ preventScroll: true });
+    window.scrollTo(0, 0);
+  }, []);
   const checkedAt = card.card.items.reduce((latest, { checkedAt: at }) =>
     Date.parse(at) > Date.parse(latest) ? at : latest, card.card.items[0].checkedAt);
   const date = state.appointmentDate;
   return (
     <main className={styles.cardShell}>
       <section data-testid="visit-card" className={styles.visitCard} aria-labelledby="card-title">
-        <h1 id="card-title">I need an ASL interpreter</h1>
+        <h1 id="card-title" tabIndex={-1} ref={heading}>I need an ASL interpreter</h1>
         <p data-testid="card-date" className={styles.cardMeta}>
-          <Icon name="clock" /> Appointment: {date ? <time dateTime={date}>{formatDay(date)}</time> : "date not set"}
+          <Icon name="clock" /> Appointment: <time dateTime={date}>{formatDay(date)}</time>
         </p>
         <p data-testid="card-checked" className={styles.cardMeta}>
           <Icon name="check" /> Checked by me: <time dateTime={checkedAt}>{formatMoment(checkedAt)}</time>
@@ -748,6 +898,7 @@ function VisitCard({ state, card, onBack }: { state: AppState; card: Extract<Car
           <Icon name="warning" /> AI-drafted, checked by me — not a substitute for an interpreter.
         </p>
       </section>
+      {notice}
       <button type="button" className={styles.secondary} onClick={onBack}><Icon name="back" /> Back to my items</button>
     </main>
   );
